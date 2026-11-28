@@ -18,6 +18,4 @@ ctest --test-dir neighborcache_backend/build --output-on-failure
 
 DiskANN supports a baseline search with zero NC capacity. For a cached search, set `NEIGHBORCACHE_NCACHE_CAP_NODES` to a positive node count and use a fresh result prefix. PipeANN loads the shared library when `PIPEANN_NMD=1`.
 
-See the [DiskANN dependencies](diskann/README.md), [cache configuration](diskann/README-path-seed.md), [engine integration](neighborcache_backend/README.md) and [experiment ledger](experiments/neighborcache_alignment/EXPERIMENTS.md). Historical comparisons in the ledger identify the implementation measured in each run.
-
-The [pre-cleanup SIFT100M measurements](https://github.com/strivesnail/Merit/blob/4efb25d/README.md#sift100m-moving-hotspot-result) remain available with the code used for those runs.
+See the [DiskANN dependencies](diskann/README.md), [cache configuration](diskann/README-path-seed.md), [engine integration](neighborcache_backend/README.md), [dual-SSD benchmark](experiments/spacev100m_dual/README.md) and [experiment ledger](experiments/neighborcache_alignment/EXPERIMENTS.md).

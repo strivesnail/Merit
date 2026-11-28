@@ -6,55 +6,10 @@
 #include "common_includes.h"
 #include "windows_customizations.h"
 
-#include <unordered_set>
-
 namespace diskann
 {
 
-struct VamanaGraph
-{
-    uint32_t width = 0;
-    uint64_t medoid = 0;
-    uint64_t num_points = 0;
-    std::vector<std::vector<uint32_t>> adjacency;
-};
-
-DISKANN_DLLEXPORT int load_vamana_graph(const std::string &mem_index_file, VamanaGraph &graph);
-
-DISKANN_DLLEXPORT std::string normalize_relayout(std::string layout);
-
-// order[new_id] = old_id. Edge-importance seed + k-hop paths per page.
-DISKANN_DLLEXPORT int compute_edge_relayout_order(
-    const VamanaGraph &graph, const std::vector<uint64_t> &node_expand,
-    const std::vector<std::tuple<uint32_t, uint32_t, uint64_t>> &directed_edges, uint64_t nnodes_per_sector,
-    uint32_t k_hops, std::vector<uint32_t> &order);
-
-// order[new_id] = old_id. Hot-node seed + k-hop neighborhood; page fill via highest avg edge-weight path.
-DISKANN_DLLEXPORT int compute_hot_node_relayout_order(
-    const VamanaGraph &graph, const std::vector<uint64_t> &node_expand,
-    const std::vector<std::tuple<uint32_t, uint32_t, uint64_t>> &directed_edges, uint64_t nnodes_per_sector,
-    uint32_t k_hops, std::vector<uint32_t> &order);
-
-// order[new_id] = old_id. Layout E (directed_beam) page packing over full disk index.
-DISKANN_DLLEXPORT int compute_directed_beam_relayout_order(
-    const VamanaGraph &graph, const std::vector<uint64_t> &node_expand,
-    const std::vector<std::tuple<uint32_t, uint32_t, uint64_t>> &directed_edges, uint64_t nnodes_per_sector,
-    uint32_t beam_width, std::vector<uint32_t> &order);
-
-// order[new_id] = old_id. edge_star page packing over full disk index.
-DISKANN_DLLEXPORT int compute_edge_star_relayout_order(
-    const VamanaGraph &graph, const std::vector<uint64_t> &node_expand,
-    const std::vector<std::tuple<uint32_t, uint32_t, uint64_t>> &directed_edges, uint64_t nnodes_per_sector,
-    std::vector<uint32_t> &order);
-
-// NEIGHBORCACHE disk cache: edge-importance page packing;
-
-DISKANN_DLLEXPORT int save_relayout_order(const std::string &path, const std::vector<uint32_t> &order,
-                                          uint64_t nnodes_per_sector);
-
 DISKANN_DLLEXPORT int load_relayout_order(const std::string &path, std::vector<uint32_t> &order,
                                           uint64_t &nnodes_per_sector);
-
-DISKANN_DLLEXPORT int read_disk_index_nnodes_per_sector(const std::string &disk_index_file, uint64_t &nnodes_per_sector);
 
 } // namespace diskann

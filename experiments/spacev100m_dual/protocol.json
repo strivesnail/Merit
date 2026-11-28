@@ -1,0 +1,185 @@
+{
+  "source_commit": "3433744",
+  "query_source": {
+    "query_file": "/mnt/nvme2/spacev100m_uniform500k_20261123/L64_500k_x10_heat280000/spacev100m_uniform500k_x10_shuffled.i8bin",
+    "source_queries": "/mnt/nvme2/spacev100m_uniform500k_20261123/spacev100m_uniform500k.i8bin",
+    "source_sha256": "3e419bfbc7224849abd489e56d0d1565254bee3a30a90c7e40f80fd4ee066da6",
+    "sha256": "a1ca9d95c82dba62083d6785cb9517e1b7b456a1166345504cf26c2b5c4b54f1",
+    "seed": 2026112304,
+    "rng": "NumPy default_rng (PCG64)",
+    "numpy": "2.5.4",
+    "unique_vectors": 500000,
+    "accesses_per_vector": 10,
+    "queries": 5000000,
+    "dimension": 100,
+    "dtype": "int8",
+    "indexed_unique": 72200,
+    "unindexed_unique": 427800,
+    "indexed_accesses": 722000,
+    "unindexed_accesses": 4278000,
+    "exact_match_fraction": 0.1444,
+    "byte_size": 500000008,
+    "sampling": "Shuffle all visits together after repeating each unique query."
+  },
+  "all_points_fresh": true,
+  "points": [
+    [
+      "pipeann_nc",
+      32
+    ],
+    [
+      "pipeann_lru",
+      32
+    ],
+    [
+      "diskann_nc",
+      32
+    ],
+    [
+      "diskann_lru",
+      32
+    ],
+    [
+      "starling",
+      32
+    ],
+    [
+      "margo",
+      32
+    ],
+    [
+      "pipeann_nc",
+      16
+    ],
+    [
+      "pipeann_lru",
+      16
+    ],
+    [
+      "diskann_nc",
+      16
+    ],
+    [
+      "diskann_lru",
+      16
+    ],
+    [
+      "starling",
+      16
+    ],
+    [
+      "margo",
+      16
+    ],
+    [
+      "pipeann_nc",
+      64
+    ],
+    [
+      "pipeann_lru",
+      64
+    ],
+    [
+      "diskann_nc",
+      64
+    ],
+    [
+      "diskann_lru",
+      64
+    ],
+    [
+      "starling",
+      64
+    ],
+    [
+      "margo",
+      64
+    ],
+    [
+      "pipeann_nc",
+      128
+    ],
+    [
+      "pipeann_lru",
+      128
+    ],
+    [
+      "diskann_nc",
+      128
+    ],
+    [
+      "diskann_lru",
+      128
+    ],
+    [
+      "starling",
+      128
+    ],
+    [
+      "margo",
+      128
+    ],
+    [
+      "pipeann_nc",
+      256
+    ],
+    [
+      "pipeann_lru",
+      256
+    ],
+    [
+      "diskann_nc",
+      256
+    ],
+    [
+      "diskann_lru",
+      256
+    ],
+    [
+      "starling",
+      256
+    ],
+    [
+      "margo",
+      256
+    ],
+    [
+      "pipeann_nc",
+      512
+    ],
+    [
+      "pipeann_lru",
+      512
+    ],
+    [
+      "diskann_nc",
+      512
+    ],
+    [
+      "diskann_lru",
+      512
+    ],
+    [
+      "starling",
+      10
+    ],
+    [
+      "margo",
+      10
+    ]
+  ],
+  "N_capacity": {
+    "diskann_lru": 801317,
+    "diskann_nc": 765308,
+    "pipeann_lru": 404544,
+    "pipeann_nc": 368535
+  },
+  "prefetch_pages": 3200,
+  "writers": 4,
+  "recall": "fraction of ten results within the exhaustive tenth-neighbor squared distance; ties accepted",
+  "drives": [
+    "/mnt/nvme2",
+    "/mnt/nvme0"
+  ],
+  "layout": "4 KiB even on nvme2, odd on nvme0, both original graph and NC D pages"
+}

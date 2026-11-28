@@ -10,8 +10,6 @@
     "immutable index",
     "native node cache disabled in validation",
     "unlimited search IO budget in validation",
-    "online cold start, PREFILL=0"
-  ],
-  "historical_notes": "historical/README.md",
-  "historical_validation": "/mnt/nvme2/nc_shared_backend_20261027/final"
+    "online cold start"
+  ]
 }
