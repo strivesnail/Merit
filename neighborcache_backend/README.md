@@ -13,7 +13,7 @@ export NEIGHBORCACHE_BACKEND_LIBRARY="$PWD/neighborcache_backend/build/libneighb
 
 | Engine | Enable NC | Host integration |
 | --- | --- | --- |
-| PipeANN | `PIPEANN_NMD=1` | In-tree PipeANN search adapter |
+| PipeANN | `PIPEANN_NMD=1` | [PipeANN search adapter on pipeann-nmd](https://github.com/strivesnail/Merit/tree/pipeann-nmd/pipeann) |
 | AiSAQ | `AISAQ_NMD=1` | [Patch and installation](../experiments/aisaq_nmd/README.md) |
 | Starling / MARGO | Positive `NEIGHBORCACHE_NCACHE_CAP_NODES` | [Pinned revisions and patches](../experiments/neighborcache_alignment/adapters.json) |
 
