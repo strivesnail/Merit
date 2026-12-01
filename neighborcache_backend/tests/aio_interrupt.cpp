@@ -31,6 +31,22 @@ int main() {
                                     {r.get_file_desc(), 4096, 4096, (char *)buf + 4096}};
     r.read_multi(multi, ctx);
     if (memcmp(buf, original.data(), 8192)) throw std::runtime_error("multi-fd data mismatch");
+    unsigned waits_before = calls, work_calls = 0;
+    memset(buf, 0, 8192);
+    r.read_multi_with_work(multi, ctx, [&] {
+        ++work_calls;
+        if (calls != waits_before) throw std::logic_error("work started after waiting");
+    });
+    if (work_calls != 1 || memcmp(buf, original.data(), 8192))
+        throw std::runtime_error("overlapped multi-fd read failed");
+    memset(buf, 0, 8192);
+    try {
+        r.read_multi_with_work(multi, ctx, [] { throw std::logic_error("callback"); });
+        throw std::runtime_error("lost callback exception");
+    } catch (const std::logic_error &) {
+        if (memcmp(buf, original.data(), 8192))
+            throw std::runtime_error("callback exception escaped before reads completed");
+    }
     if (interrupts < 4 || partials < 2) throw std::runtime_error("faults not exercised");
     free(buf); r.deregister_thread(); r.close(); unlink(path);
     std::cout << "PASS EINTR=" << interrupts << " partial=" << partials << '\n';

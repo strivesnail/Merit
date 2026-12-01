@@ -71,3 +71,9 @@ PipeANN+NC L=32 全部 500 万次查询及 Recall 核验完成。第二点开跑
 2026-11-28 18:29 UTC，双盘恢复读写。日志回放后原始 29 份结果可解析且摘要与 measured.csv 一致。登记从 MARGO L=256 attempt2 续跑剩余 7 点，逐点双盘 TRIM。采集块设备统计时按挂载点和 UUID 识别。[运行目录](/mnt/nvme2/spacev100m-six-dual-3433744-a24jl019)。
 
 2026-11-28 18:34 UTC，原双盘测试已恢复后台调度。进度 29/36，MARGO L=256 attempt2，阶段 trimming both drives。本次重建的 PipeANN+NC 主程序 SHA-256 与重启前一致。每点继续要求两盘回执均成功。[当前状态](/mnt/nvme2/spacev100m-six-dual-3433744-a24jl019/status.json) · [本轮 TRIM](/mnt/nvme2/spacev100m-six-dual-3433744-a24jl019/runs/margo_L256/attempt2/trim.log)。
+
+## DiskANN 搜索优化合并验证
+
+2026-12-01，已完成。与发布前的 main（9535a6b）逐字节比较 Top-10 ID 和距离。索引及 D 页位于 tmpfs，每组 1,600 条查询、4 个查询线程、4 个写线程、W=8。L=32、L=512、L=32 打开 PQ 预过滤三组均一致。L=512 将原图按 4 KiB 奇偶条带拆到两个文件后也全部一致，该组排空并核验了 10,090 张 D 页。后端四项 CTest 全部通过。[常规验证](/home/jianz/workload/merit-bench/publish-diskann-oQ2hLJcz/new-smoke.json) · [条带验证](/home/jianz/workload/merit-bench/publish-diskann-oQ2hLJcz/striped-smoke.json) · [CTest](/home/jianz/workload/merit-bench/publish-diskann-oQ2hLJcz/ctest.log)
+
+此前在 SPACEV100M 冷启动首 50 万查询上分别测量了读盘与计算重叠、复用每轮数组、缓存父 seed 指针的局部开销。各组以补页批读为基线。参数为 L=512、W=8、10 个查询线程和 4 个写线程。此次四项合并的验证只校验查询及落盘结果。[逐项实验记录](/home/jianz/workload/merit-bench/l512-search-ablation-D9nyOYuJ/results.md)

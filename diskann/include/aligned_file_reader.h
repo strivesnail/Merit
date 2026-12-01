@@ -5,6 +5,7 @@
 
 #define MAX_IO_DEPTH 128
 
+#include <functional>
 #include <vector>
 #include <atomic>
 
@@ -132,6 +133,13 @@ class AlignedFileReader
 
     // Multi-fd batch (Linux AIO: one io_submit). Default: group by fd, sequential read() per group.
     virtual void read_multi(std::vector<FdAlignedRead> &read_reqs, IOContext &ctx);
+    // Readers may run work once after submission and before waiting. Callers
+    // must also handle readers that complete the reads without running work.
+    virtual void read_multi_with_work(std::vector<FdAlignedRead> &reqs, IOContext &ctx,
+                                      const std::function<void()> &)
+    {
+        read_multi(reqs, ctx);
+    }
 
 #ifdef USE_BING_INFRA
     // wait for completion of one request in a batch of requests

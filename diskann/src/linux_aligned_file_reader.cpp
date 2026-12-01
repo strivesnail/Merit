@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <iostream>
 #include <mutex>
 #include <vector>
@@ -224,7 +225,8 @@ void execute_io(io_context_t ctx, int fd, std::vector<AlignedRead> &read_reqs, i
     }
 }
 
-void execute_io_multi(io_context_t ctx, std::vector<FdAlignedRead> &read_reqs, int graph_fd, int odd_fd, uint64_t n_retries = 0)
+void execute_io_multi(io_context_t ctx, std::vector<FdAlignedRead> &read_reqs, int graph_fd, int odd_fd,
+                      const std::function<void()> &work, uint64_t n_retries = 0)
 {
     if (read_reqs.empty())
         return;
@@ -254,6 +256,12 @@ void execute_io_multi(io_context_t ctx, std::vector<FdAlignedRead> &read_reqs, i
                 std::cerr << "io_submit(multi) failed; returned " << ret << ", expected=" << n_ops << std::endl;
                 exit(-1);
             }
+            std::exception_ptr work_error;
+            if (iter == 0 && work)
+            {
+                try { work(); }
+                catch (...) { work_error = std::current_exception(); }
+            }
             if (lat)
                 ret = neighborcache_lat_wait(ctx, cb.data(), n_ops, evts, t0) ? (int64_t)n_ops : -1;
             else
@@ -263,6 +271,8 @@ void execute_io_multi(io_context_t ctx, std::vector<FdAlignedRead> &read_reqs, i
                 std::cerr << "io_getevents(multi) failed; returned " << ret << ", expected=" << n_ops << std::endl;
                 exit(-1);
             }
+            if (work_error)
+                std::rethrow_exception(work_error);
             break;
         }
     }
@@ -400,9 +410,13 @@ void LinuxAlignedFileReader::read(std::vector<AlignedRead> &read_reqs, io_contex
 
 void LinuxAlignedFileReader::read_multi(std::vector<FdAlignedRead> &read_reqs, io_context_t &ctx)
 {
-    if (read_reqs.empty())
-        return;
-    execute_io_multi(ctx, read_reqs, file_desc, odd_fd);
+    execute_io_multi(ctx, read_reqs, file_desc, odd_fd, {});
+}
+
+void LinuxAlignedFileReader::read_multi_with_work(std::vector<FdAlignedRead> &reqs, IOContext &ctx,
+                                                 const std::function<void()> &work)
+{
+    execute_io_multi(ctx, reqs, file_desc, odd_fd, work);
 }
 
 void neighborcache_io_latency_report()

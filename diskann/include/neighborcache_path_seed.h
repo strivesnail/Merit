@@ -167,13 +167,15 @@ class PathSeedCache {
                 if(sent==-EINTR || sent==-EAGAIN)continue;
                 if(sent<=0)throw std::runtime_error("path cache io_submit failed");
                 long completed=0;
+                bool short_io=false;
                 while(completed<sent){
                     long nr=io_getevents(ctx,1,sent-completed,events,nullptr);
                     if(nr==-EINTR)continue;
                     if(nr<=0)throw std::runtime_error("path cache io_getevents failed");
-                    for(long i=0;i<nr;i++)if(events[i].res!=block)throw std::runtime_error("short path page I/O");
+                    for(long i=0;i<nr;i++) if(events[i].res!=block) short_io=true;
                     completed+=nr;
                 }
+                if(short_io)throw std::runtime_error("short path page I/O");
                 done+=sent;
             }
         }
@@ -306,10 +308,24 @@ public:
         std::cout<<"path cache pages="<<allocated<<" writes="<<writes<<" merge_reads="<<merge_reads
                  <<" cross_worker_hits="<<cross<<" coalesced_worker_reads="<<flights<<std::endl;
     }
-    Location lookup(uint32_t node,uint32_t parent,int worker){
+    struct ParentMemo {
+        struct Entry { uint32_t id = UINT32_MAX; Seed* seed = nullptr; };
+        std::array<Entry,shards> entries{};
+    };
+    Location lookup(uint32_t node,uint32_t parent,int worker,ParentMemo* memo=nullptr){
         Location disk;
         for(auto owner:{node,parent}){
-            auto s=find(owner);if(!s)continue;
+            Seed* s;
+            if (memo && owner == parent && owner != UINT32_MAX) {
+                auto& entry = memo->entries[shard(owner)];
+                if (entry.id == owner) s = entry.seed;
+                else {
+                    s = find(owner);
+                    // Directory entries live for the cache lifetime. A miss can change.
+                    if (s) entry = {owner, s};
+                }
+            } else s = find(owner);
+            if (!s) continue;
             std::lock_guard lock(s->mu);
             for(auto& page:s->pages){
                 auto p=page.get();
@@ -341,7 +357,8 @@ public:
     }
     uint64_t page_count() const { return allocated.load(); }
     uint64_t write_count() const { return writes.load(); }
-    unsigned fetch(std::vector<Request>& req,int worker,io_context_t ctx, AlignedFileReader& reader, std::vector<FdAlignedRead>& combined){
+    unsigned fetch(std::vector<Request>& req,int worker,io_context_t ctx, AlignedFileReader& reader, std::vector<FdAlignedRead>& combined,
+                   const std::function<void()>& while_reading={}){
         struct Load {std::shared_ptr<std::promise<Image>> promise;std::shared_future<Image> future;Image image;uint32_t owner;};
         std::unordered_map<Page*,Load> loads;std::vector<Op> ops;
         for(auto& r:req){
@@ -363,7 +380,7 @@ public:
         }
         for (const auto& op : ops)
             combined.emplace_back(page_file(op.p->pos), page_offset(op.p->pos), block, op.image.bytes->data);
-        if (!combined.empty()) reader.read_multi(combined,ctx);
+        if (!combined.empty()) reader.read_multi_with_work(combined,ctx,while_reading);
         for(auto& it:loads){
             auto& j=it.second;if(!j.promise)continue;
             {std::lock_guard lock(it.first->io);cache(j.owner,worker).put(it.first,j.image);it.first->flight={};}
@@ -430,12 +447,52 @@ private:
         enqueue(p.get());
         return count;
     }
-    void append(Query& q, uint32_t seed, const Group& group, Seed& s, int worker) {
+    using PrefixMap = std::unordered_map<Page*, Image>;
+    static bool missing_member(const Seed& seed, uint32_t node) {
+        return std::none_of(seed.pages.begin(), seed.pages.end(),
+                            [&](const auto& page) { return page->slot(node) != UINT32_MAX; });
+    }
+    PrefixMap read_prefixes(const std::vector<uint32_t>& order, const std::unordered_map<uint32_t, Group>& groups,
+                            int worker, io_context_t ctx) {
+        PrefixMap result;
+        if (!ctx) return result;
+        std::vector<Op> ops;
+        for (auto id : order) {
+            auto seed = find(id);
+            if (!seed) continue;
+            std::lock_guard seed_lock(seed->mu);
+            if (seed->pages.empty()) continue;
+            auto page = seed->pages.back().get();
+            auto count = page->count.load(std::memory_order_acquire);
+            if (!count || count == slots || result.count(page)) continue;
+            const auto& children = groups.at(id);
+            if (std::none_of(children.begin(), children.end(),
+                             [&](const Record* child) { return missing_member(*seed, child->node); })) continue;
+
+            std::lock_guard page_lock(page->io);
+            if (page->dirty.bytes || page->saved != count) continue;
+            auto& buffer = cache(page->owner, worker);
+            {
+                std::lock_guard cache_lock(buffer.mu);
+                auto it = buffer.entries.find(page);
+                if (it != buffer.entries.end() && it->second.image.count >= count) continue;
+            }
+            Image prefix{std::make_shared<Bytes>(), count, worker};
+            result.emplace(page, prefix);
+            ops.push_back({page, std::move(prefix)});
+        }
+        if (!ops.empty()) {
+            residual::Scope timer(residual::OldRead);
+            transfer(ctx, ops, false);
+            merge_reads += ops.size();
+        }
+        return result;
+    }
+    void append(Query& q, uint32_t seed, const Group& group, Seed& s, int worker, const PrefixMap& prefetched) {
         residual::Scope meta(residual::SeedMetadata);
         Group missing;
         for(auto r:group)
-            if(std::none_of(s.pages.begin(),s.pages.end(),
-                            [&](const auto& p){return p->slot(r->node)!=UINT32_MAX;}))
+            if(missing_member(s,r->node))
                 missing.push_back(r);
         meta.stop();
         size_t i=0;
@@ -467,6 +524,11 @@ private:
                     memcpy(img.bytes->data,q.records[q.index.at(seed)].data.data(),width);
                 else {
                     auto prefix=p->dirty.bytes?p->dirty:cache(p->owner,worker).get(p,old-1);
+                    if (!prefix.bytes) {
+                        // A different seed may have extended this shared page since the batch.
+                        auto it = prefetched.find(p);
+                        if (it != prefetched.end() && it->second.count >= old) prefix = it->second;
+                    }
                     if(prefix.bytes) memcpy(img.bytes->data,prefix.bytes->data,old*width);
                     else {
                         residual::Scope sample(residual::OldRead);
@@ -492,11 +554,12 @@ private:
         }
     }
 public:
-    void commit(Query& q,int worker) {
+    void commit(Query& q,int worker,io_context_t ctx=nullptr) {
         std::unordered_map<uint32_t,Group> groups;
         for(auto& r:q.records) if(r.depth>=4) groups[r.parent].push_back(&r);
         std::vector<uint32_t> order;
         for(auto& r:q.records) if(groups.count(r.node)) order.push_back(r.node);
+        const auto prefixes = read_prefixes(order,groups,worker,ctx);
         for(size_t i=0;i<order.size();++i) {
             uint32_t a=order[i];
             auto s=find(a,true);
@@ -510,7 +573,7 @@ public:
                 }
                 lock.lock();
             }
-            append(q,a,groups.at(a),*s,worker);
+            append(q,a,groups.at(a),*s,worker,prefixes);
         }
     }
 };

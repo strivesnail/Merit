@@ -1501,22 +1501,80 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
     {
         Neighbor candidate;
         const char *record = nullptr;
+        bool resident = false;
+        bool prepared = false;
+        float distance = 0;
         const T *static_coords = nullptr;
         std::pair<uint32_t, uint32_t *> static_neighbors{};
     };
     std::vector<std::vector<char>> copies;
     if (_nodes)
         copies.resize(beam_width, std::vector<char>(_max_node_len));
+    std::vector<ExpandedNode> beam;
+    std::vector<PathSeedCache::Request> disk;
+    std::vector<size_t> disk_slots;
+    std::vector<PathSeedCache::Location> pins;
+    std::vector<AlignedRead> base_reads;
+    std::vector<uint64_t> sectors;
+    std::vector<size_t> base_slots;
+    std::vector<FdAlignedRead> combined;
+    PathSeedCache::ParentMemo parent_memo;
+    std::vector<float> resident_pq;
+    if (_path_cache)
+    {
+        disk.reserve(beam_width);
+        disk_slots.reserve(beam_width);
+        pins.reserve(beam_width);
+        combined.reserve(beam_width);
+        if (!prefilter_pq)
+            resident_pq.resize(size_t(beam_width) * _max_degree);
+    }
+    beam.reserve(beam_width);
+    base_reads.reserve(beam_width);
+    sectors.reserve(beam_width);
+    base_slots.reserve(beam_width);
+
+    auto coordinates = [](const ExpandedNode &entry) {
+        return entry.record ? entry.record : reinterpret_cast<const char *>(entry.static_coords);
+    };
+    auto neighborhood = [&](const ExpandedNode &entry) {
+        if (!entry.record) return entry.static_neighbors;
+        auto list = offset_to_node_nhood(const_cast<char *>(entry.record));
+        return std::make_pair(*list, list + 1);
+    };
+    auto exact_distance = [&](const char *coords) {
+        std::memcpy(data_buf, coords, _disk_bytes_per_point);
+        if (!_use_disk_index_pq)
+            return _dist_cmp->compare(aligned_query_T, data_buf, (uint32_t)_aligned_dim);
+        if (metric == diskann::Metric::INNER_PRODUCT)
+            return _disk_pq_table.inner_product(query_float, reinterpret_cast<uint8_t *>(data_buf));
+        return _disk_pq_table.l2_distance(query_float, reinterpret_cast<uint8_t *>(data_buf));
+    };
+    auto compute_resident = [&] {
+        for (size_t i = 0; i < beam.size(); ++i)
+        {
+            auto &entry = beam[i];
+            if (!entry.resident) continue;
+            auto [count, neighbors] = neighborhood(entry);
+            if (count > _max_degree) continue; // Validated in expansion order below.
+            entry.distance = exact_distance(coordinates(entry));
+            if (!prefilter_pq && count)
+                compute_dists(neighbors, count, resident_pq.data() + i * _max_degree);
+            entry.prepared = true;
+        }
+    };
+    const std::function<void()> no_work;
+    const std::function<void()> prepare_resident = _path_cache ? std::function<void()>(compute_resident) : no_work;
     while (retset.has_unexpanded_node() && num_ios < io_limit)
     {
-        std::vector<ExpandedNode> beam;
-        std::vector<PathSeedCache::Request> disk;
-        std::vector<size_t> disk_slots;
-        std::vector<PathSeedCache::Location> pins;
-        std::vector<AlignedRead> base_reads;
-        std::vector<uint64_t> sectors;
-        std::vector<size_t> base_slots;
-        beam.reserve(beam_width);
+        beam.clear();
+        disk.clear();
+        disk_slots.clear();
+        pins.clear();
+        base_reads.clear();
+        sectors.clear();
+        base_slots.clear();
+        combined.clear();
         if (stats && _record_hop_frontier)
         {
             stats->hop_frontier_trace.emplace_back();
@@ -1538,6 +1596,7 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             node_lookup.stop();
             if (node_hit)
             {
+                beam.back().resident = true;
                 beam.back().record = copies[i].data();
                 if (stats)
                     ++stats->n_cache_hits;
@@ -1546,6 +1605,7 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             auto it = _nhood_cache.find(id);
             if (it != _nhood_cache.end())
             {
+                beam.back().resident = true;
                 beam.back().static_coords = _coord_cache.at(id);
                 beam.back().static_neighbors = it->second;
                 if (stats)
@@ -1557,10 +1617,11 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
                 residual::Scope directory_lookup(residual::Dlookup);
                 if (stats)
                     ++stats->n_neighborcache_dcache_demand_probes;
-                auto loc = _path_cache->lookup(id, candidate.nc_parent, path_worker);
+                auto loc = _path_cache->lookup(id, candidate.nc_parent, path_worker, &parent_memo);
                 if (loc.image.bytes)
                 {
                     pins.push_back(loc);
+                    beam.back().resident = true;
                     beam.back().record = _path_cache->record(loc);
                     if (stats)
                         ++stats->n_neighborcache_prefetch_hits;
@@ -1605,15 +1666,19 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             residual::Scope read_time(residual::ReadPath);
             io_timer.reset();
             unsigned d_reads = 0;
-            if (disk.empty())
+            const bool overlap = _path_cache && beam.size() > base_reads.size() + disk.size();
+            if (disk.empty() && !overlap)
                 reader->read(base_reads, ctx);
             else
             {
-                std::vector<FdAlignedRead> combined;
                 int fd = static_cast<LinuxAlignedFileReader *>(reader.get())->get_file_desc();
                 for (auto &r : base_reads)
                     combined.emplace_back(fd, r.offset, r.len, r.buf);
-                d_reads = _path_cache->fetch(disk, path_worker, ctx, *reader, combined);
+                if (disk.empty())
+                    reader->read_multi_with_work(combined, ctx, prepare_resident);
+                else
+                    d_reads = _path_cache->fetch(disk, path_worker, ctx, *reader, combined,
+                                                 overlap ? prepare_resident : no_work);
             }
             num_ios += base_reads.size() + d_reads;
             if (stats)
@@ -1652,15 +1717,9 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
         {
             const auto &entry = beam[i];
             uint32_t id = entry.candidate.id, parent = entry.candidate.nc_parent;
-            const char *coords = entry.record ? entry.record : reinterpret_cast<const char *>(entry.static_coords);
-            uint32_t count = entry.static_neighbors.first;
-            const uint32_t *neighbors = entry.static_neighbors.second;
-            if (entry.record)
-            {
-                auto list = offset_to_node_nhood(const_cast<char *>(entry.record));
-                count = *list;
-                neighbors = list + 1;
-            }
+            const char *coords = coordinates(entry);
+            auto [count, ids] = neighborhood(entry);
+            const uint32_t *neighbors = ids;
             if (count > _max_degree)
                 throw std::runtime_error("Invalid cached neighborhood");
             if (_path_cache)
@@ -1678,19 +1737,15 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             _hotness_profiler.on_node_expand(id);
             if (parent != UINT32_MAX)
                 _hotness_profiler.on_directed_edge(parent, id);
-            std::memcpy(data_buf, coords, _disk_bytes_per_point);
-            float distance;
-            if (!_use_disk_index_pq)
-                distance = _dist_cmp->compare(aligned_query_T, data_buf, (uint32_t)_aligned_dim);
-            else if (metric == diskann::Metric::INNER_PRODUCT)
-                distance = _disk_pq_table.inner_product(query_float, reinterpret_cast<uint8_t *>(data_buf));
-            else
-                distance = _disk_pq_table.l2_distance(query_float, reinterpret_cast<uint8_t *>(data_buf));
-            full_retset.emplace_back(id, distance);
+            full_retset.emplace_back(id, entry.prepared ? entry.distance : exact_distance(coords));
             uint64_t size = count;
             cpu_timer.reset();
             bool prefiltered = prepare_pq_neighbors(neighbors, size);
-            compute_dists(neighbors, size, dist_scratch);
+            const float *distances = dist_scratch;
+            if (entry.prepared && !prefilter_pq && size)
+                distances = resident_pq.data() + i * _max_degree;
+            else
+                compute_dists(neighbors, size, dist_scratch);
             if (stats)
                 stats->n_cmps += size;
             for (size_t j = 0; j < size; ++j)
@@ -1704,7 +1759,7 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
                 if (use_filter && !point_has_label(child, filter_label) &&
                     (!_use_universal_label || !point_has_label(child, _universal_filter_label)))
                     continue;
-                Neighbor candidate(child, dist_scratch[j]);
+                Neighbor candidate(child, distances[j]);
                 candidate.nc_parent = id;
                 retset.insert(candidate);
                 ++cmps;
@@ -1717,7 +1772,9 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
     if (_path_cache)
     {
         residual::Scope commit_time(residual::Commit);
-        _path_cache->commit(path_query, path_worker);
+        pins.clear();
+        disk.clear();
+        _path_cache->commit(path_query, path_worker, ctx);
     }
     // re-sort by distance
     std::sort(full_retset.begin(), full_retset.end());

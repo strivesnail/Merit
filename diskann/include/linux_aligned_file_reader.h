@@ -41,6 +41,8 @@ class LinuxAlignedFileReader : public AlignedFileReader
     void read(std::vector<AlignedRead> &read_reqs, IOContext &ctx, bool async = false) override;
 
     void read_multi(std::vector<FdAlignedRead> &read_reqs, IOContext &ctx) override;
+    void read_multi_with_work(std::vector<FdAlignedRead> &reqs, IOContext &ctx,
+                              const std::function<void()> &work) override;
 };
 
 // Per-request / per-batch read latency histogram, enabled by NEIGHBORCACHE_IO_LAT_PROFILE=1.
