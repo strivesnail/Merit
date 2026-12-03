@@ -79,3 +79,11 @@ PipeANN+NC L=32 全部 500 万次查询及 Recall 核验完成。第二点开跑
 此前在 SPACEV100M 冷启动首 50 万查询上分别测量了读盘与计算重叠、复用每轮数组、缓存父 seed 指针的局部开销。各组以补页批读为基线。参数为 L=512、W=8、10 个查询线程和 4 个写线程。此次四项合并的验证只校验查询及落盘结果。[逐项实验记录](/home/jianz/workload/merit-bench/l512-search-ablation-D9nyOYuJ/results.md)
 
 2026-12-03. SPACEV100M, L=32, 500K × 10, SSD 0+1. The eviction-triggered cache with windowed statistics, slot-based N-cache LRU and prefetch entry reuse achieved 14,839.59 QPS and 5.606 GiB peak RSS. All five variant runs reproduced the baseline top-10 IDs and distances. [Build and measurements](eviction_seed_packing/README.md).
+
+## DiskANN M-cache and paired heaps
+
+2026-12-03. Registered L=32 correctness run. Two passes over the first 3,000 SPACEV100M queries, 10 search workers, 4 writers, D cap 128 pages, M cap 16,384 records, prefetch 64 pages, N-cache 256 nodes, SSD 0+1. The runner trims both mounts before search. [Run and raw receipts](/home/jianz/workload/merit-bench/diskann-mcache-heap-IuuC6VmP/pressure).
+
+The initial integration reproduced all 6,000 top-10 ID and distance rows, with 120 replacements and 128 verified slots. Registered a second run with historical N-residency admission and non-promoting N-cache reads during assembly, same pressure configuration and fresh dual TRIM. [Final run](/home/jianz/workload/merit-bench/diskann-mcache-heap-IuuC6VmP/pressure-final).
+
+Completed. Final policy: 128 admissions, 14 replacements, 475 refreshes and 617 page writes. Search read 9,229 D pages and assembly issued 9,392 additional base reads. All 6,000 top-10 ID and distance rows exactly matched the reference, and all 128 resident pages passed disk readback. Each D stripe occupied 262,144 bytes. [Audit](/home/jianz/workload/merit-bench/diskann-mcache-heap-IuuC6VmP/pressure-final/audit.json) · [TRIM](/home/jianz/workload/merit-bench/diskann-mcache-heap-IuuC6VmP/pressure-final/trim.log) · [Search log](/home/jianz/workload/merit-bench/diskann-mcache-heap-IuuC6VmP/pressure-final/query.log).

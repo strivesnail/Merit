@@ -1,0 +1,136 @@
+--- a/src/pq_flash_index.cpp
++++ b/src/pq_flash_index.cpp
+@@ -1409,7 +1409,7 @@
+     const int path_worker=_path_cache ? omp_get_thread_num() : 0;
+     auto admit_node = [this](uint32_t id, const char* record) {
+         auto pages = _nodes->admit(id, record);
+-        if (!pages.empty()) _path_cache->node_evicted(pages);
++        if (!pages.empty()) throw std::logic_error("unexpected seed subscription");
+     };
+     // query <-> PQ chunk centers distances
+     _pq_table.preprocess_query(query_rotated); // center the query and rotate if
+@@ -1525,7 +1525,7 @@
+     std::vector<uint64_t> sectors;
+     std::vector<size_t> base_slots;
+     std::vector<FdAlignedRead> combined;
+-    PathSeedCache::ParentMemo parent_memo;
++
+     std::vector<float> resident_pq;
+     if (_path_cache)
+     {
+@@ -1624,7 +1624,7 @@
+                 residual::Scope directory_lookup(residual::Dlookup);
+                 if (stats)
+                     ++stats->n_neighborcache_dcache_demand_probes;
+-                auto loc = _path_cache->lookup(id, candidate.nc_parent, path_worker, &parent_memo);
++                auto loc = _path_cache->lookup(id, candidate.nc_parent, path_worker);
+                 if (loc.image.bytes)
+                 {
+                     pins.push_back(loc);
+@@ -1781,7 +1781,12 @@
+         residual::Scope commit_time(residual::Commit);
+         pins.clear();
+         disk.clear();
+-        _path_cache->commit(path_query, path_worker, ctx);
++        _path_cache->commit(path_query, path_worker, [&](uint32_t id, char *out) {
++            std::vector<AlignedRead> reqs{AlignedRead(get_node_sector(id) * defaults::SECTOR_LEN,
++                num_sectors_per_node * defaults::SECTOR_LEN, sector_scratch)};
++            reader->read(reqs, ctx);
++            std::memcpy(out, offset_to_node(sector_scratch, id), _max_node_len);
++        });
+     }
+     // re-sort by distance
+     std::sort(full_retset.begin(), full_retset.end());
+--- a/apps/search_disk_index.cpp
++++ b/apps/search_disk_index.cpp
+@@ -353,9 +353,6 @@
+         const bool fixed_query_workers = query_schedule != nullptr && std::strcmp(query_schedule, "static") == 0;
+         omp_set_schedule(fixed_query_workers ? omp_sched_static : omp_sched_dynamic, 1);
+         diskann::cout << "Query scheduling: " << (fixed_query_workers ? "static,1" : "dynamic,1") << std::endl;
+-        struct HitBin {std::array<uint64_t,4> attempts{},seeds{};uint64_t direct=0;};
+-        const size_t windows=(query_num+499999)/500000;
+-        std::vector<std::vector<HitBin>> hit_counts(num_threads,std::vector<HitBin>(windows));
+         std::atomic<uint64_t> completed_queries{0};
+         std::chrono::steady_clock::time_point previous_checkpoint=std::chrono::steady_clock::now();
+         uint64_t previous_writes=0;std::mutex checkpoint_mu;
+@@ -375,7 +372,6 @@
+             auto& timing=stats.times(i);
+             timing.worker=worker;
+             timing.start=rotation_trial::now()-rotation_trial::start_ns.load();
+-            diskann::eviction_hits={};
+             rotation_trial::queue_wait_ns=0; rotation_trial::merge_pages=0;
+             if (!filtered_search)
+             {
+@@ -403,12 +399,6 @@
+             timing.end=rotation_trial::now()-rotation_trial::start_ns.load();
+             timing.wait=rotation_trial::queue_wait_ns; timing.merge_pages=rotation_trial::merge_pages;
+             const auto ordinal=completed_queries.fetch_add(1,std::memory_order_relaxed);
+-            auto& bin=hit_counts[worker][ordinal/500000];
+-            for(size_t k=0;k<4;++k){
+-                bin.attempts[k]+=diskann::eviction_hits.attempts[k];
+-                bin.seeds[k]+=diskann::eviction_hits.seeds[k];
+-            }
+-            bin.direct+=diskann::eviction_hits.direct;
+             std::copy(ids.begin(),ids.end(),query_result_ids[test_id].data()+i*recall_at);
+             if((ordinal+1)%500000==0){
+                 std::lock_guard checkpoint_lock(checkpoint_mu);
+@@ -445,22 +435,6 @@
+                      <<" qps_including_drain="<<query_num/(diff.count()+drain)<<std::endl;
+         }
+         rotation_trial::dump(rotation_trial::now());
+-        std::ofstream out("eviction-counts.csv");
+-        out<<"queries_end,queries,miss,prefetch_only,d_only,both,first_miss,first_prefetch,first_d,first_both,direct\n";
+-        for(size_t i=0;i<query_num;i+=500000){
+-            const auto hi=std::min(i+500000,query_num);
+-            std::array<uint64_t,4> pushes{},seeds{};uint64_t direct=0;
+-            for(const auto& worker:hit_counts){
+-                const auto& bin=worker[i/500000];
+-                direct+=bin.direct;
+-                for(size_t k=0;k<4;++k){pushes[k]+=bin.attempts[k];seeds[k]+=bin.seeds[k];}
+-            }
+-            out<<hi<<','<<hi-i;
+-            for(auto v:pushes)out<<','<<v;
+-            for(auto v:seeds)out<<','<<v;
+-            out<<','<<direct<<'\n';
+-        }
+-        out.close();
+         if (trace_timeline)
+         {
+             const std::string path = std::string(timeline_path) + ".L" + std::to_string(L) + ".csv";
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -14,7 +14,7 @@
+         in_mem_data_store.cpp in_mem_graph_store.cpp
+         natural_number_set.cpp memory_mapper.cpp partition.cpp pq.cpp
+         pq_flash_index.cpp scratch.cpp logger.cpp utils.cpp filter_utils.cpp index_factory.cpp abstract_index.cpp pq_l2_distance.cpp pq_data_store.cpp
+-        hotness_profiler.cpp relayout_utils.cpp)
++        hotness_profiler.cpp relayout_utils.cpp neighborcache_metadata_cache.cpp)
+     if (RESTAPI)
+         list(APPEND CPP_SOURCES restapi/search_wrapper.cpp restapi/server.cpp)
+     endif()
+--- a/include/neighborcache_nodes.h
++++ b/include/neighborcache_nodes.h
+@@ -139,6 +139,16 @@
+         if (it == s.entries.end())
+             return false;
+         s.touch(it->second);
++        std::memcpy(dst, s.records.data() + width * it->second, width);
++        return true;
++    }
++    // Page maintenance must not promote a member in the demand LRU.
++    bool peek(uint32_t id, char *dst) {
++        if (!maybe_contains(id)) return false;
++        auto &s = shard(id);
++        std::lock_guard lock(s.mutex);
++        auto it = s.entries.find(id);
++        if (it == s.entries.end()) return false;
+         std::memcpy(dst, s.records.data() + width * it->second, width);
+         return true;
+     }
+--- a/apps/CMakeLists.txt
++++ b/apps/CMakeLists.txt
+@@ -20,0 +21,4 @@
++
++add_executable(check_heap_policy EXCLUDE_FROM_ALL check_policy.cpp)
++target_compile_options(check_heap_policy PRIVATE -UNDEBUG)
++target_link_libraries(check_heap_policy ${PROJECT_NAME} ${DISKANN_ASYNC_LIB} atomic)
