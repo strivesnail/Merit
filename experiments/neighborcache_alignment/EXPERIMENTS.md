@@ -77,3 +77,5 @@ PipeANN+NC L=32 全部 500 万次查询及 Recall 核验完成。第二点开跑
 2026-12-01，已完成。与发布前的 main（9535a6b）逐字节比较 Top-10 ID 和距离。索引及 D 页位于 tmpfs，每组 1,600 条查询、4 个查询线程、4 个写线程、W=8。L=32、L=512、L=32 打开 PQ 预过滤三组均一致。L=512 将原图按 4 KiB 奇偶条带拆到两个文件后也全部一致，该组排空并核验了 10,090 张 D 页。后端四项 CTest 全部通过。[常规验证](/home/jianz/workload/merit-bench/publish-diskann-oQ2hLJcz/new-smoke.json) · [条带验证](/home/jianz/workload/merit-bench/publish-diskann-oQ2hLJcz/striped-smoke.json) · [CTest](/home/jianz/workload/merit-bench/publish-diskann-oQ2hLJcz/ctest.log)
 
 此前在 SPACEV100M 冷启动首 50 万查询上分别测量了读盘与计算重叠、复用每轮数组、缓存父 seed 指针的局部开销。各组以补页批读为基线。参数为 L=512、W=8、10 个查询线程和 4 个写线程。此次四项合并的验证只校验查询及落盘结果。[逐项实验记录](/home/jianz/workload/merit-bench/l512-search-ablation-D9nyOYuJ/results.md)
+
+2026-12-03. SPACEV100M, L=32, 500K × 10, SSD 0+1. The eviction-triggered cache with windowed statistics, slot-based N-cache LRU and prefetch entry reuse achieved 14,839.59 QPS and 5.606 GiB peak RSS. All five variant runs reproduced the baseline top-10 IDs and distances. [Build and measurements](eviction_seed_packing/README.md).

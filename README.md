@@ -19,3 +19,5 @@ ctest --test-dir neighborcache_backend/build --output-on-failure
 DiskANN supports a baseline search with zero NC capacity. For a cached search, set `NEIGHBORCACHE_NCACHE_CAP_NODES` to a positive node count and use a fresh result prefix.
 
 See the [DiskANN dependencies](diskann/README.md), [cache configuration](diskann/README-path-seed.md), [engine integration](neighborcache_backend/README.md), [dual-SSD benchmark](experiments/spacev100m_dual/README.md) and [experiment ledger](experiments/neighborcache_alignment/EXPERIMENTS.md).
+
+The [eviction-triggered DiskANN cache experiment](experiments/neighborcache_alignment/eviction_seed_packing/README.md) includes the measured L=32 implementation, build instructions and 5M-query results.
