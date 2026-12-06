@@ -1,0 +1,444 @@
+--- a/apps/search_disk_index.cpp
++++ b/apps/search_disk_index.cpp
+@@ -0,0 +1 @@
++#include "nrole_diag.h"
+@@ -376,0 +378 @@
++            node_diag::query_id=i;
+--- a/src/pq_flash_index.cpp
++++ b/src/pq_flash_index.cpp
+@@ -1408,0 +1409 @@
++    const bool classify=_path_cache && node_diag::sampled();
+@@ -1510,0 +1512 @@
++        uint64_t parent_dedup_own = UINT64_MAX;
+@@ -1605,0 +1608,5 @@
++                if(classify){
++                    const auto shadow=_path_cache->lookup(id,candidate.nc_parent,path_worker,nullptr,true);
++                    path_query.sources.push_back(shadow.credited<0 ? node_diag::n_other :
++                      (shadow.credited==0 ? node_diag::n_leaf : node_diag::n_internal));
++                }
+@@ -1615,0 +1623 @@
++                if(classify)path_query.sources.push_back(node_diag::n_static);
+@@ -1627,0 +1636,2 @@
++                if(loc.owner==id && loc.p && (loc.lease || loc.credited>=0))
++                    beam.back().parent_dedup_own=loc.p->pos;
+@@ -1629,0 +1640 @@
++                    if(classify)path_query.sources.push_back(loc.credited<0 ? node_diag::pf_other : (loc.credited==0 ? node_diag::pf_leaf : node_diag::pf_internal));
+@@ -1644,0 +1656 @@
++                    if(classify)path_query.sources.push_back(loc.lease->role==0 ? node_diag::d_leaf : node_diag::d_internal);
+@@ -1651,0 +1664 @@
++            if(classify)path_query.sources.push_back(node_diag::base);
+@@ -1735,0 +1749 @@
++                path_query.records.back().own_page=entry.parent_dedup_own;
+@@ -1783,0 +1798,9 @@
++        if(classify){
++            auto& q=path_query; if(q.sources.size()!=q.records.size())throw std::logic_error("audit sources");
++            std::vector<unsigned char> parent(q.records.size());
++            for(auto& r:q.records)if(r.parent!=UINT32_MAX)parent[q.index.at(r.parent)]=1;
++            unsigned w=node_diag::query_id/500000;
++            std::lock_guard lock(node_diag::gate);++node_diag::sampled_queries[w];
++            for(size_t i=0;i<q.records.size();++i)
++              ++node_diag::table[w][q.records[i].depth>=3][parent[i]][q.sources[i]];
++        }
+--- a/include/neighborcache_path_seed.h
++++ b/include/neighborcache_path_seed.h
+@@ -0,0 +1 @@
++#include "nrole_diag.h"
+@@ -3,0 +5 @@
++#include "prefetch_quota_lru.h"
+@@ -76 +78 @@
+-    struct Image { std::shared_ptr<Bytes> bytes; unsigned count=0; int worker=-1; };
++    struct Image { std::shared_ptr<Bytes> bytes; unsigned count=0; int worker=-1; PrefetchQuotaLru::Source source{}; };
+@@ -90,0 +93 @@
++            std::unique_ptr<uint64_t[]> storage_slots;
+@@ -102,0 +106,7 @@
++        bool bounded=false;
++        uint64_t storage_slot(uint64_t pos) const {
++            return bounded ? chunk(pos).storage_slots[pos%4096] : pos;
++        }
++        void assign_slot(uint64_t pos,uint64_t physical){
++            chunk(pos).storage_slots[pos%4096]=physical;
++        }
+@@ -116 +126,3 @@
+-            levels[l][block-first]=std::make_unique<Chunk>();
++            auto next=std::make_unique<Chunk>();
++            if(bounded)next->storage_slots=std::make_unique<uint64_t[]>(4096);
++            levels[l][block-first]=std::move(next);
+@@ -121 +133 @@
+-        uint16_t packing_group;
++        uint64_t origin_query;
+@@ -122,0 +135 @@
++        bool internal=false;
+@@ -271,0 +285 @@
++        std::unordered_map<Page*,PrefetchQuotaLru::Lease> pending_slots;
+@@ -273,0 +288,38 @@
++    std::unique_ptr<PrefetchQuotaLru> role_lru;
++    PrefetchQuotaLru::Lease pin_page(uint64_t id) const {
++        return role_lru->pin(id,physical.storage_slot(id));
++    }
++    static constexpr uint64_t no_page=UINT64_MAX;
++    static constexpr size_t history_words=1u<<20;
++    std::unique_ptr<std::atomic<uint64_t>[]> history{new std::atomic<uint64_t>[history_words]{}};
++    const bool remove_parent=std::getenv("MERIT_TRY_PARENT_DEDUP")!=nullptr;
++    std::atomic<uint64_t> parent_served{0},parent_with_own_disk{0},eligible{0},omitted{0};
++    struct Tracking { uint64_t observed=0,with_self=0; };
++    struct Sample {std::mutex lock; std::unordered_map<uint64_t,Tracking> admitted;};
++    std::array<Sample,64> follows;
++    static uint64_t edge(uint32_t parent,uint32_t child){return (uint64_t(parent)<<32)|child;}
++    static uint64_t mix(uint64_t v){
++        v^=v>>30;v*=0xbf58476d1ce4e5b9ULL;v^=v>>27;v*=0x94d049bb133111ebULL;return v^(v>>31);
++    }
++    bool benefited(uint64_t h)const{
++        return history[(h>>6)%history_words].load(std::memory_order_relaxed)&(uint64_t(1)<<(h%64));
++    }
++    void candidate(uint64_t key,uint64_t h){
++        eligible.fetch_add(1,std::memory_order_relaxed);
++        if(h>>56)return;
++        auto& sample=follows[(h>>32)%64];std::lock_guard lock(sample.lock);
++        sample.admitted.try_emplace(key);
++    }
++    void parent_hit(uint32_t parent,uint32_t child,bool own_disk){
++        if(parent==child)return;
++        parent_served.fetch_add(1,std::memory_order_relaxed);
++        if(own_disk)parent_with_own_disk.fetch_add(1,std::memory_order_relaxed);
++        uint64_t key=edge(parent,child),h=mix(key);
++        if(!benefited(h))history[(h>>6)%history_words].fetch_or(uint64_t(1)<<(h%64),std::memory_order_relaxed);
++        if(h>>56)return;
++        auto& sample=follows[(h>>32)%64];std::lock_guard lock(sample.lock);
++        auto it=sample.admitted.find(key);
++        if(it!=sample.admitted.end()){++it->second.observed;it->second.with_self+=own_disk;}
++    }
++    bool classify_pages=false;
++    std::atomic<uint64_t> internal_pages{0};
+@@ -304 +356 @@
+-    int stripe(Page* p) const {return files[1]>=0 ? p->pos&1 : 0;}
++    int stripe(Page* p) const {return files[1]>=0 ? physical.storage_slot(p->pos)&1 : 0;}
+@@ -347 +399 @@
+-                auto& o=ops[off+i];auto offset=page_offset(o.p->pos); const int fd=page_file(o.p->pos);
++                auto& o=ops[off+i];auto offset=page_offset(physical.storage_slot(o.p->pos)); const int fd=page_file(physical.storage_slot(o.p->pos));
+@@ -423,0 +476 @@
++        size_t verified=0;
+@@ -424,0 +478,2 @@
++            if(role_lru && !pin_page(sample.first))continue;
++            auto slot=physical.storage_slot(sample.first);
+@@ -426 +481 @@
+-            do {bytes=::pread(page_file(sample.first),observed.data,block,page_offset(sample.first));}
++            do {bytes=::pread(page_file(slot),observed.data,block,page_offset(slot));}
+@@ -429,0 +485 @@
++            ++verified;
+@@ -431 +487 @@
+-        std::cout<<"verified_disk_samples="<<verify_on_disk.size()<<std::endl;
++        std::cout<<"verified_disk_samples="<<verified<<std::endl;
+@@ -437,0 +494 @@
++        const auto role=pieces.front()->internal?PrefetchQuotaLru::Internal:PrefetchQuotaLru::Leaf;
+@@ -441,0 +499,2 @@
++            if(piece->internal!=pieces.front()->internal)
++                throw std::logic_error("leaf and internal fragments on the same page");
+@@ -444 +503,2 @@
+-                if(std::find(disk->ids.begin(),end,piece->ids[k])!=end)continue;
++                auto prior=std::find(disk->ids.begin(),end,piece->ids[k]);
++                if(prior!=end)continue;
+@@ -450,0 +511 @@
++        if(role==PrefetchQuotaLru::Internal)internal_pages.fetch_add(1,std::memory_order_relaxed);
+@@ -452,0 +514,5 @@
++        PrefetchQuotaLru::Lease lease;
++        if(role_lru){
++            lease=role_lru->admit(position,role);
++            physical.assign_slot(position,lease->number);
++        }
+@@ -457 +523 @@
+-        Image img{bytes,count,-1};
++        Image img{bytes,count,-1,lease};
+@@ -459 +525,5 @@
+-        {std::lock_guard lock(state.mu);state.dirty.emplace(disk,img);}
++        {
++            std::lock_guard lock(state.mu);
++            state.dirty.emplace(disk,img);
++            if(lease)state.pending_slots.emplace(disk,std::move(lease));
++        }
+@@ -487 +557 @@
+-                if(physical.written(ref.position()))mask|=2;
++                if(physical.written(ref.position()) && (!role_lru || pin_page(ref.position())))mask|=2;
+@@ -560 +630,2 @@
+-            pack_fragment(piece,packers[piece->packing_group],seed,cause,first);
++            const unsigned lane=(piece->origin_query%packing_groups)+(piece->internal?packing_groups:0);
++            pack_fragment(piece,packers[lane],seed,cause,first);
+@@ -687 +758 @@
+-                ++local_writes[files[1] >= 0 ? (op.p->pos & 1) : 0];
++                ++local_writes[files[1] >= 0 ? (physical.storage_slot(op.p->pos) & 1) : 0];
+@@ -691,0 +763 @@
++                if(role_lru)state.pending_slots.erase(op.p);
+@@ -692,0 +765 @@
++            if(role_lru)role_lru->io_released();
+@@ -711 +784 @@
+-    struct Record {uint32_t node,parent,depth;std::vector<char> data;};
++    struct Record {uint32_t node,parent,depth;std::vector<char> data;uint64_t own_page=no_page;};
+@@ -712,0 +786 @@
++        std::vector<unsigned char> sources;
+@@ -734 +808 @@
+-    struct Location {Page* p=nullptr;uint32_t owner=0,slot=0;Image image;};
++    struct Location {Page* p=nullptr;uint32_t owner=0,slot=0;Image image;PrefetchQuotaLru::Lease lease;int credited=-1;};
+@@ -738,2 +812,13 @@
+-        packers.reserve(packing_groups);
+-        for(unsigned i=0;i<packing_groups;++i) packers.emplace_back(slots);
++        if(const char* s=std::getenv("NEIGHBORCACHE_ROLE_DCACHE_PAGES")){
++            std::string value(s);
++            if(value.empty() || value.find_first_not_of("0123456789")!=std::string::npos)
++                throw std::invalid_argument("invalid role D-cache capacity");
++            size_t cap=std::stoull(value);
++            if(cap){
++                role_lru=std::make_unique<PrefetchQuotaLru>(cap);
++                physical.bounded=true;
++            }
++        }
++        classify_pages=role_lru || std::getenv("NEIGHBORCACHE_ROLE_SPLIT")!=nullptr;
++        packers.reserve(2*packing_groups);
++        for(unsigned i=0;i<2*packing_groups;++i) packers.emplace_back(slots);
+@@ -820,0 +906,28 @@
++        if(classify_pages){
++            const auto internal=internal_pages.load();
++            std::cout<<"sealed_page_roles leaf="<<checked-internal<<" internal="<<internal<<std::endl;
++        }
++        uint64_t live_pages=0,live_slots=0,unique=0,sealed_slots=0;
++        std::vector<uint64_t> seen;
++        for(uint64_t id=0;id<checked;++id){
++            auto& page=physical.at(id);sealed_slots+=page.count;
++            if(!pin_page(id))continue;
++            ++live_pages;live_slots+=page.count;
++            for(unsigned k=0;k<page.count;++k){
++                size_t word=page.ids[k]/64;auto mask=uint64_t(1)<<(page.ids[k]%64);
++                if(word>=seen.size())seen.resize(word+1);
++                if(!(seen[word]&mask)){++unique;seen[word]|=mask;}
++            }
++        }
++        uint64_t observed_edges=0,ever_used=0,ever_with_own=0,n_hit=0,n_with=0;
++        for(auto& sample:follows)for(auto& kv:sample.admitted){
++            ++observed_edges;ever_used+=kv.second.observed!=0;ever_with_own+=kv.second.with_self!=0;
++            n_hit+=kv.second.observed;n_with+=kv.second.with_self;
++        }
++        std::cout<<"dedup_census mode="<<remove_parent<<" parent_served="<<parent_served
++                 <<" parent_with_own_disk="<<parent_with_own_disk<<" eligible="<<eligible<<" omitted="<<omitted
++                 <<" live_pages="<<live_pages<<" live_slots="<<live_slots<<" live_distinct="<<unique
++                 <<" sealed_slots="<<sealed_slots<<" sampled_edges="<<observed_edges<<" sampled_used="<<ever_used
++                 <<" sampled_used_with_self="<<ever_with_own<<" sampled_hits="<<n_hit<<" sampled_hits_with_self="<<n_with<<std::endl;
++        node_diag::report();
++        if(role_lru)role_lru->report();
+@@ -822 +935 @@
+-           full_pages+rollover_pages+final_pages!=checked || final_pages>packers.size() ||
++           full_pages+rollover_pages+final_pages!=checked || final_pages>2*packers.size() ||
+@@ -844 +957 @@
+-    Location lookup(uint32_t node,uint32_t parent,int worker,ParentMemo* memo=nullptr){
++    Location lookup(uint32_t node,uint32_t parent,int worker,ParentMemo* memo=nullptr,bool probe=false){
+@@ -863,0 +977 @@
++                    if(probe)return {};
+@@ -865,0 +980 @@
++                    if(owner!=node)parent_hit(owner,node,disk.p && disk.owner==node);
+@@ -872,2 +987,11 @@
+-                auto img=cache(p->owner(),worker).get(key(p),slot);
+-                if(img.bytes){if(img.worker!=worker)++cross;return {p,owner,slot,img};}
++                auto& pagecache=cache(p->owner(),worker);
++                auto img=probe?pagecache.peek(key(p),slot+1):pagecache.get(key(p),slot);
++                if(img.bytes){
++                    auto src=img.source.lock();
++                    int credited=src ? int(src->role) : -1;
++                    if(probe){if(src)role_lru->observe(src,1);return {p,owner,slot,img,{},credited};}
++                    if(img.worker!=worker)++cross;
++                    if(owner!=node)parent_hit(owner,node,disk.p && disk.owner==node);
++                    if(role_lru)role_lru->hit(src,true,img.worker>=0,owner!=node);
++                    return {p,owner,slot,img,{},credited};
++                }
+@@ -878 +1002,6 @@
+-                    if(it!=state.dirty.end()){++forwarded;return {p,owner,slot,it->second};}
++                    if(it!=state.dirty.end()){if(probe)return {}; if(owner!=node)parent_hit(owner,node,disk.p && disk.owner==node); ++forwarded;return {p,owner,slot,it->second};}
++                }
++                if(!disk.p){
++                    auto lease=role_lru ? pin_page(p->pos) : PrefetchQuotaLru::Lease{};
++                    if(role_lru && !lease)continue;
++                    disk={p,owner,slot,{},std::move(lease)};
+@@ -880 +1008,0 @@
+-                if(!disk.p)disk={p,owner,slot,{}};
+@@ -883,0 +1012,2 @@
++        if(probe)return {};
++        if(disk.lease){role_lru->hit(disk.lease,false);disk.image.source=disk.lease;}
+@@ -890,3 +1020,3 @@
+-        loc.image={std::make_shared<Bytes>(),unsigned(loc.p->count),worker};
+-        fd=page_file(loc.p->pos);
+-        offset=page_offset(loc.p->pos);
++        loc.image={std::make_shared<Bytes>(),unsigned(loc.p->count),worker,loc.image.source};
++        fd=page_file(physical.storage_slot(loc.p->pos));
++        offset=page_offset(physical.storage_slot(loc.p->pos));
+@@ -920 +1050 @@
+-                    job.image={std::make_shared<Bytes>(),unsigned(p->count),worker};
++                    job.image={std::make_shared<Bytes>(),unsigned(p->count),worker,loc.image.source};
+@@ -921,0 +1052 @@
++                    if(loc.lease)role_lru->observe(loc.lease,0);
+@@ -928 +1059 @@
+-            combined.emplace_back(page_file(op.p->pos), page_offset(op.p->pos), block, op.image.bytes->data);
++            combined.emplace_back(page_file(physical.storage_slot(op.p->pos)), page_offset(physical.storage_slot(op.p->pos)), block, op.image.bytes->data);
+@@ -962,0 +1094,4 @@
++        // Each request now owns an independent memory image. Drop every disk
++        // pin before the caller admits nodes and can trigger another D write.
++        for(auto& r:req)r.location.lease.reset();
++        if(role_lru)role_lru->io_released();
+@@ -975 +1110 @@
+-    bool missing_member(const Seed& seed,uint32_t node)const{
++    bool missing_member(const Seed& seed,uint32_t node){
+@@ -979 +1114,4 @@
+-            if(slot!=UINT32_MAX)return false;
++            if(slot==UINT32_MAX)continue;
++            if(!role_lru || !ref.sealed())return false;
++            auto* p=&physical.at(ref.position());
++            if(pin_page(p->pos) || cache(p->owner(),0).contains_prefix(key(p),slot+1))return false;
+@@ -983 +1121 @@
+-    void append(Query& q,uint32_t seed,const Group& group,Seed& s,int worker,uint16_t packing_group,
++    void append(Query& q,uint32_t seed,const Group& group,Seed& s,int worker,uint64_t origin_query,bool internal,
+@@ -988,3 +1126,11 @@
+-        for(auto r:group)
+-            if(missing_member(s,r->node))
+-                missing.push_back(r);
++        for(auto r:group){
++            if(!missing_member(s,r->node))continue;
++            if(r!=group.front() && r->own_page!=no_page){
++                const auto key=edge(seed,r->node), hash=mix(key);
++                if(!benefited(hash) && pin_page(r->own_page)){
++                    candidate(key,hash);
++                    if(remove_parent){omitted.fetch_add(1,std::memory_order_relaxed);continue;}
++                }
++            }
++            missing.push_back(r);
++        }
+@@ -998 +1144 @@
+-                fresh->owner=seed;fresh->index=uint32_t(s.length);fresh->packing_group=packing_group;
++                fresh->owner=seed;fresh->index=uint32_t(s.length);fresh->origin_query=origin_query;
+@@ -1001,0 +1148 @@
++            if(internal)p->internal=true;
+@@ -1010,3 +1157,4 @@
+-                    auto node=missing[i++]->node;
+-                    if(std::find(p->ids.begin(),p->ids.begin()+n,node)==p->ids.begin()+n)
+-                        p->ids[n++]=node;
++                    const auto* child=missing[i++];
++                    if(std::find(p->ids.begin(),p->ids.begin()+n,child->node)==p->ids.begin()+n){
++                        p->ids[n++]=child->node;
++                    }
+@@ -1041 +1189 @@
+-        const uint16_t packing_group=next_query_group.fetch_add(1,std::memory_order_relaxed)%packing_groups;
++        const uint64_t origin_query=next_query_group.fetch_add(1,std::memory_order_relaxed);
+@@ -1045 +1193 @@
+-        for(auto& r:q.records) if(groups.count(r.node)) order.push_back(r.node);
++        for(auto& r:q.records) if(groups.count(r.node))order.push_back(r.node);
+@@ -1046,0 +1195 @@
++        size_t internal_seeds=0;
+@@ -1048,0 +1198,7 @@
++            const auto& children=groups.at(id);
++            // Classify the whole seed from all children expanded in this query,
++            // including children already cached. Only missing records are appended.
++            const bool internal=std::any_of(children.begin(),children.end(),[&](const Record* child){
++                return groups.count(child->node)!=0;
++            });
++            internal_seeds+=internal;
+@@ -1053 +1209 @@
+-                append(q,id,groups.at(id),*seed,worker,packing_group,pieces);
++                append(q,id,children,*seed,worker,origin_query,internal,pieces);
+@@ -1056,0 +1213 @@
++        if(role_lru)role_lru->query_finished(order.size()-internal_seeds,internal_seeds);
+--- a/include/seed_page_packer.h
++++ b/include/seed_page_packer.h
+@@ -2 +1,0 @@
+-
+@@ -10,3 +8,0 @@
+-
+-// Each incoming seed fragment has distinct, immutable member IDs. The caller
+-// serializes push and finish in eviction order.
+@@ -15,8 +11,4 @@
+-    const unsigned capacity;
+-    unsigned used = 0;
+-    std::array<uint32_t, MaxSlots> ids;
+-    std::vector<SeedRef> open;
+-
+-    bool contains(uint32_t id) const {
+-        return std::find(ids.begin(), ids.begin() + used, id) != ids.begin() + used;
+-    }
++    struct Page {
++        unsigned used = 0;
++        std::array<uint32_t, MaxSlots> ids{};
++        std::vector<SeedRef> fragments;
+@@ -24,5 +16,2 @@
+-    bool fits(SeedRef seed, unsigned count) const {
+-        if (count <= capacity - used) return true;
+-        unsigned needed = used;
+-        for (unsigned i = 0; i < count; ++i) {
+-            if (!contains(seed->ids[i]) && ++needed > capacity) return false;
++        bool contains(uint32_t id) const {
++            return std::find(ids.begin(), ids.begin() + used, id) != ids.begin() + used;
+@@ -30,10 +19,19 @@
+-        return true;
+-    }
+-
+-    template<class Emit>
+-    void flush(Emit& emit) {
+-        emit(open, used);
+-        open.clear();
+-        used = 0;
+-    }
+-
++        unsigned combined_size(SeedRef seed, unsigned count) const {
++            unsigned size = used;
++            for (unsigned i = 0; i < count; ++i)
++                size += !contains(seed->ids[i]);
++            return size;
++        }
++        bool has_query(uint64_t query) const {
++            return std::any_of(fragments.begin(), fragments.end(),
++                               [query](SeedRef f) { return f->origin_query == query; });
++        }
++        template<class Emit>
++        void flush(Emit& emit) {
++            emit(fragments, used);
++            fragments.clear();
++            used = 0;
++        }
++    };
++    const unsigned capacity;
++    std::array<Page, 2> pages;
+@@ -43 +41 @@
+-        open.reserve(slots);
++        for (auto& page : pages) page.fragments.reserve(slots);
+@@ -49,3 +47,19 @@
+-        if (!fits(seed, count)) flush(emit);
+-
+-        open.push_back(seed);
++        Page* selected = nullptr;
++        bool best_same_query = false;
++        unsigned best_size = 0;
++        for (auto& page : pages) {
++            unsigned size = page.combined_size(seed, count);
++            if (size > capacity) continue;
++            bool same_query = page.has_query(seed->origin_query);
++            if (!selected || same_query > best_same_query ||
++                (same_query == best_same_query && size > best_size)) {
++                selected = &page;
++                best_same_query = same_query;
++                best_size = size;
++            }
++        }
++        if (!selected) {
++            selected = pages[0].used >= pages[1].used ? &pages[0] : &pages[1];
++            selected->flush(emit);
++        }
++        selected->fragments.push_back(seed);
+@@ -53 +67,2 @@
+-            if (!contains(seed->ids[i])) ids[used++] = seed->ids[i];
++            if (!selected->contains(seed->ids[i]))
++                selected->ids[selected->used++] = seed->ids[i];
+@@ -55 +70 @@
+-        if (used == capacity) flush(emit);
++        if (selected->used == capacity) selected->flush(emit);
+@@ -57 +71,0 @@
+-
+@@ -60 +74,2 @@
+-        if (used) flush(emit);
++        for (auto& page : pages)
++            if (page.used) page.flush(emit);
+@@ -62,2 +77 @@
+-
+-    bool empty() const { return open.empty(); }
++    bool empty() const { return pages[0].fragments.empty() && pages[1].fragments.empty(); }

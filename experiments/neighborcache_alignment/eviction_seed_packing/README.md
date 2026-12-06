@@ -4,6 +4,8 @@ This directory packages the L=32 benchmark implementation. A query records expan
 
 The retained implementation includes stable seed records, compact page and slot references, a 64-shard slot-based N-cache LRU and shared prefetch entries whose storage is reused on replacement. The benchmark archives scalar query statistics in losslessly compressed windows and reconstructs the per-query CSV and percentiles after search.
 
+The [dynamic-quota variant](dynamic_quota/README.md) adds role-separated packing, bounded replacement and optional cross-page deduplication.
+
 ## Build on Linux
 
 From the repository root, prepare a separate source tree and compile the benchmark driver. This uses the DiskANN dependencies listed in the root README plus GNU patch, Boost with `unordered_flat_map` (tested with 1.85), and the zstd development library.
