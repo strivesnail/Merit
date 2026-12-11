@@ -122,7 +122,8 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                       const double neighborcache_memory_gb = 0.0,
                       const std::string &dump_query_stats_path = "",
                       const std::string &dump_base_nodes_path = "",
-                      const std::string &dump_hop_trace_path = "")
+                      const std::string &dump_hop_trace_path = "",
+                      const std::string &mem_index_path = "", const uint32_t mem_l = 0)
 {
     diskann::cout << "Search parameters: #threads: " << num_threads << ", ";
     if (beamwidth <= 0)
@@ -186,6 +187,11 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
     if (res != 0)
     {
         return res;
+    }
+    if (mem_l)
+    {
+        _pFlashIndex->load_mem_index(mem_index_path, num_threads, mem_l);
+        diskann::cout << "Navigation graph: " << mem_index_path << ", mem_L=" << mem_l << std::endl;
     }
     log_rss("after_load");
 
@@ -719,6 +725,8 @@ int main(int argc, char **argv)
     std::string dump_query_stats_path;
     std::string dump_base_nodes_path;
     std::string dump_hop_trace_path;
+    std::string mem_index_path;
+    uint32_t mem_l;
     float fail_if_recall_below = 0.0f;
 
     po::options_description desc{
@@ -785,6 +793,10 @@ int main(int argc, char **argv)
                                        "recall on permuted indexes.");
         optional_configs.add_options()("enable_query_sector_cache", po::bool_switch()->default_value(false),
                                        "Cache disk sectors within each query; repeat reads use memory not O_DIRECT.");
+        optional_configs.add_options()("mem_index_path", po::value<std::string>(&mem_index_path)->default_value(""),
+                                       "Prefix of the tagged in-memory navigation graph.");
+        optional_configs.add_options()("mem_L", po::value<uint32_t>(&mem_l)->default_value(0),
+                                       "Navigation search list size for unfiltered queries (0 disables navigation).");
         optional_configs.add_options()("neighborcache_memory_gb",po::value<double>(&neighborcache_memory_gb)->default_value(0.0),
             "Enable the shared path cache with this N-cache budget in GiB.");
         optional_configs.add_options()(
@@ -882,21 +894,21 @@ int main(int argc, char **argv)
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters, use_reorder_data,
                     enable_access_profile, access_profile_prefix, relayout_order_prefix, enable_query_sector_cache,
                     neighborcache_memory_gb, dump_query_stats_path, dump_base_nodes_path,
-                    dump_hop_trace_path);
+                    dump_hop_trace_path, mem_index_path, mem_l);
             else if (data_type == std::string("int8"))
                 return search_disk_index<int8_t, uint16_t>(
                     metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters, use_reorder_data,
                     enable_access_profile, access_profile_prefix, relayout_order_prefix, enable_query_sector_cache,
                     neighborcache_memory_gb, dump_query_stats_path, dump_base_nodes_path,
-                    dump_hop_trace_path);
+                    dump_hop_trace_path, mem_index_path, mem_l);
             else if (data_type == std::string("uint8"))
                 return search_disk_index<uint8_t, uint16_t>(
                     metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters, use_reorder_data,
                     enable_access_profile, access_profile_prefix, relayout_order_prefix, enable_query_sector_cache,
                     neighborcache_memory_gb, dump_query_stats_path, dump_base_nodes_path,
-                    dump_hop_trace_path);
+                    dump_hop_trace_path, mem_index_path, mem_l);
             else
             {
                 std::cerr << "Unsupported data type. Use float or int8 or uint8" << std::endl;
@@ -911,21 +923,21 @@ int main(int argc, char **argv)
                                                 fail_if_recall_below, query_filters, use_reorder_data,
                                                 enable_access_profile, access_profile_prefix, relayout_order_prefix,
                                                 enable_query_sector_cache, neighborcache_memory_gb, dump_query_stats_path, dump_base_nodes_path,
-                    dump_hop_trace_path);
+                    dump_hop_trace_path, mem_index_path, mem_l);
             else if (data_type == std::string("int8"))
                 return search_disk_index<int8_t>(metric, index_path_prefix, result_path_prefix, query_file, gt_file,
                                                  num_threads, K, W, num_nodes_to_cache, search_io_limit, Lvec,
                                                  fail_if_recall_below, query_filters, use_reorder_data,
                                                  enable_access_profile, access_profile_prefix, relayout_order_prefix,
                                                  enable_query_sector_cache, neighborcache_memory_gb, dump_query_stats_path, dump_base_nodes_path,
-                                                 dump_hop_trace_path);
+                                                 dump_hop_trace_path, mem_index_path, mem_l);
             else if (data_type == std::string("uint8"))
                 return search_disk_index<uint8_t>(metric, index_path_prefix, result_path_prefix, query_file, gt_file,
                                                   num_threads, K, W, num_nodes_to_cache, search_io_limit, Lvec,
                                                   fail_if_recall_below, query_filters, use_reorder_data,
                                                   enable_access_profile, access_profile_prefix, relayout_order_prefix,
                                                   enable_query_sector_cache, neighborcache_memory_gb, dump_query_stats_path, dump_base_nodes_path,
-                                                 dump_hop_trace_path);
+                                                 dump_hop_trace_path, mem_index_path, mem_l);
             else
             {
                 std::cerr << "Unsupported data type. Use float or int8 or uint8" << std::endl;

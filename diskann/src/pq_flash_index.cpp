@@ -22,6 +22,7 @@
 #include <sstream>
 #include <thread>
 
+#include "index.h"
 #include "timer.h"
 #include "pq.h"
 #include "pq_scratch.h"
@@ -119,6 +120,44 @@ PQFlashIndex<T, LabelT>::PQFlashIndex(std::shared_ptr<AlignedFileReader> &fileRe
     this->_dist_cmp.reset(diskann::get_distance_function<T>(metric_to_invoke));
     this->_dist_cmp_float.reset(diskann::get_distance_function<float>(metric_to_invoke));
 }
+
+#ifndef EXEC_ENV_OLS
+template <typename T, typename LabelT>
+void PQFlashIndex<T, LabelT>::load_mem_index(const std::string &prefix, uint32_t num_threads, uint32_t mem_l)
+{
+    if (prefix.empty() || !num_threads || !mem_l || !_load_flag)
+        throw std::invalid_argument("Navigation requires a loaded disk index, a graph prefix, threads and positive mem_L");
+
+    // The navigation graph uses original vectors. The on-disk MIPS transform adds one dimension.
+    const auto dim = _data_dim - (metric == Metric::INNER_PRODUCT);
+    size_t rows = 0, cols = 0;
+    const size_t header_bytes = 2 * sizeof(uint32_t);
+    const auto data_bytes = get_file_size(prefix + ".data");
+    if (data_bytes < header_bytes)
+        throw std::invalid_argument("Missing or truncated navigation vectors: " + prefix + ".data");
+    get_bin_metadata(prefix + ".data", rows, cols);
+    if (!rows || rows > _num_points || cols != dim ||
+        data_bytes - header_bytes != rows * uint64_t(dim) * sizeof(T))
+        throw std::invalid_argument("Navigation vectors do not match disk index dimensions or data type");
+    size_t tag_rows = 0, tag_cols = 0;
+    if (get_file_size(prefix + ".tags") != header_bytes + rows * sizeof(uint32_t))
+        throw std::invalid_argument("Expected one uint32 disk node ID per navigation vector: " + prefix + ".tags");
+    get_bin_metadata(prefix + ".tags", tag_rows, tag_cols);
+    if (tag_rows != rows || tag_cols != 1)
+        throw std::invalid_argument("Invalid navigation tag file dimensions");
+    if (get_graph_num_frozen_points(prefix) != 0)
+        throw std::invalid_argument("Navigation requires a static memory graph");
+    auto graph = std::make_unique<Index<T, uint32_t, uint32_t>>(metric, dim, 0, nullptr, nullptr, 0, false, true);
+    mem_l = static_cast<uint32_t>(std::min<size_t>(mem_l, rows));
+    graph->load(prefix.c_str(), num_threads, mem_l);
+    tsl::robin_set<uint32_t> tags;
+    graph->get_active_tags(tags);
+    if (tags.size() != rows || std::any_of(tags.begin(), tags.end(), [&](uint32_t id) { return id >= _num_points; }))
+        throw std::invalid_argument("Navigation tags must be unique disk index node IDs in range");
+    _mem_index = std::move(graph);
+    _mem_l = mem_l;
+}
+#endif
 
 template <typename T, typename LabelT> PQFlashIndex<T, LabelT>::~PQFlashIndex()
 {
@@ -1448,49 +1487,73 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
         return true;
     };
 
-    uint32_t best_medoid = 0;
-    float best_dist = (std::numeric_limits<float>::max)();
-    if (!use_filter)
+    if (_mem_index && !use_filter)
     {
-        for (uint64_t cur_m = 0; cur_m < _num_medoids; cur_m++)
+        const size_t requested = std::min<uint64_t>(_mem_l, l_search);
+        std::vector<uint32_t> starts(requested);
+        std::vector<T *> unused_vectors;
+        const size_t found = _mem_index->search_with_tags(query1, requested, _mem_l, starts.data(), nullptr,
+                                                          unused_vectors);
+        // Chunk the PQ calculation to fit the existing neighbor-distance scratch buffer.
+        for (size_t offset = 0; offset < found; offset += defaults::MAX_GRAPH_DEGREE)
         {
-            float cur_expanded_dist =
-                _dist_cmp_float->compare(query_float, _centroid_data + _aligned_dim * cur_m, (uint32_t)_aligned_dim);
-            if (cur_expanded_dist < best_dist)
+            const size_t count = std::min<size_t>(found - offset, defaults::MAX_GRAPH_DEGREE);
+            compute_dists(starts.data() + offset, count, dist_scratch);
+            for (size_t i = 0; i < count; ++i)
             {
-                best_medoid = _medoids[cur_m];
-                best_dist = cur_expanded_dist;
+                const auto id = starts[offset + i];
+                visited.insert(id);
+                retset.insert(Neighbor(id, dist_scratch[i]));
+                _hotness_profiler.on_node_visit(id);
             }
         }
     }
-    else
+    if (retset.size() == 0)
     {
-        if (_filter_to_medoid_ids.find(filter_label) != _filter_to_medoid_ids.end())
+        uint32_t best_medoid = 0;
+        float best_dist = (std::numeric_limits<float>::max)();
+        if (!use_filter)
         {
-            const auto &medoid_ids = _filter_to_medoid_ids[filter_label];
-            for (uint64_t cur_m = 0; cur_m < medoid_ids.size(); cur_m++)
+            for (uint64_t cur_m = 0; cur_m < _num_medoids; cur_m++)
             {
-                // for filtered index, we dont store global centroid data as for unfiltered index, so we use PQ distance
-                // as approximation to decide closest medoid matching the query filter.
-                compute_dists(&medoid_ids[cur_m], 1, dist_scratch);
-                float cur_expanded_dist = dist_scratch[0];
+                float cur_expanded_dist =
+                    _dist_cmp_float->compare(query_float, _centroid_data + _aligned_dim * cur_m, (uint32_t)_aligned_dim);
                 if (cur_expanded_dist < best_dist)
                 {
-                    best_medoid = medoid_ids[cur_m];
+                    best_medoid = _medoids[cur_m];
                     best_dist = cur_expanded_dist;
                 }
             }
         }
         else
         {
-            throw ANNException("Cannot find medoid for specified filter.", -1, __FUNCSIG__, __FILE__, __LINE__);
+            if (_filter_to_medoid_ids.find(filter_label) != _filter_to_medoid_ids.end())
+            {
+                const auto &medoid_ids = _filter_to_medoid_ids[filter_label];
+                for (uint64_t cur_m = 0; cur_m < medoid_ids.size(); cur_m++)
+                {
+                    // for filtered index, we dont store global centroid data as for unfiltered index, so we use PQ distance
+                    // as approximation to decide closest medoid matching the query filter.
+                    compute_dists(&medoid_ids[cur_m], 1, dist_scratch);
+                    float cur_expanded_dist = dist_scratch[0];
+                    if (cur_expanded_dist < best_dist)
+                    {
+                        best_medoid = medoid_ids[cur_m];
+                        best_dist = cur_expanded_dist;
+                    }
+                }
+            }
+            else
+            {
+                throw ANNException("Cannot find medoid for specified filter.", -1, __FUNCSIG__, __FILE__, __LINE__);
+            }
         }
-    }
 
-    compute_dists(&best_medoid, 1, dist_scratch);
-    retset.insert(Neighbor(best_medoid, dist_scratch[0]));
-    visited.insert(best_medoid);
-    this->_hotness_profiler.on_node_visit(best_medoid);
+        compute_dists(&best_medoid, 1, dist_scratch);
+        retset.insert(Neighbor(best_medoid, dist_scratch[0]));
+        visited.insert(best_medoid);
+        this->_hotness_profiler.on_node_visit(best_medoid);
+    }
 
     uint32_t cmps = 0;
     uint32_t hops = 0;

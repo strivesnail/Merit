@@ -44,6 +44,8 @@
 namespace diskann
 {
 
+template <typename T, typename TagT, typename LabelT> class Index;
+
 template <typename T, typename LabelT = uint32_t> class PQFlashIndex
 {
   public:
@@ -55,6 +57,8 @@ template <typename T, typename LabelT = uint32_t> class PQFlashIndex
 #ifdef EXEC_ENV_OLS
     DISKANN_DLLEXPORT int load(diskann::MemoryMappedFiles &files, uint32_t num_threads, const char *index_prefix);
 #else
+    DISKANN_DLLEXPORT void load_mem_index(const std::string &prefix, uint32_t num_threads, uint32_t mem_l);
+
     // load compressed data, and obtains the handle to the disk-resident index
     DISKANN_DLLEXPORT int load(uint32_t num_threads, const char *index_prefix);
 #endif
@@ -235,6 +239,9 @@ template <typename T, typename LabelT = uint32_t> class PQFlashIndex
     bool _use_disk_index_pq = false;
     uint64_t _disk_pq_n_chunks = 0;
     FixedChunkPQTable _disk_pq_table;
+
+    std::unique_ptr<Index<T, uint32_t, uint32_t>> _mem_index;
+    uint32_t _mem_l = 0;
 
     // medoid/start info
 
