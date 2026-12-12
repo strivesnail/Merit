@@ -17,13 +17,14 @@ struct SplitCounters {
     std::array<std::atomic<uint64_t>,9> submit_sizes{};
     std::atomic<unsigned> max_inflight{0};
     std::atomic<uint64_t> window_polls{0},window_pages{0},window_scores{0},window_ns{0};
+    std::atomic<uint64_t> early_reads{0}, ready_at_expansion{0};
     ~SplitCounters() {
         std::cout<<"split_io vectors="<<vectors<<" reads="<<reads<<" staging="<<staging
                  <<" tail_ns="<<tail_ns<<" wait_ns="<<waits_ns<<" outstanding_at_next_beam="<<past_beam
                  <<" adj_reads="<<adj_reads<<" uses="<<uses<<" multi="<<multi<<" max_inflight="<<max_inflight;
         for(unsigned i=1; i<submit_sizes.size(); ++i) std::cout<<" batch"<<i<<"="<<submit_sizes[i];
         std::cout<<" window_polls="<<window_polls<<" window_pages="<<window_pages
-                 <<" window_scores="<<window_scores<<" window_ns="<<window_ns<<std::endl;
+                 <<" early_reads="<<early_reads<<" ready_at_expansion="<<ready_at_expansion<<" window_scores="<<window_scores<<" window_ns="<<window_ns<<std::endl;
     }
 };
 inline SplitCounters split_counters;
@@ -105,9 +106,12 @@ public:
         static const bool value=[](){auto mode=std::getenv("MERIT_SPLIT_SCHEDULE");return mode && std::string(mode)=="deferred";}();
         return value;
     }
+    uint64_t early_reads=0,ready_at_expansion=0;
     uint64_t reads=0, vectors=0, staging=0, wait_ns=0, tail_ns=0, past_beam=0;
     std::unordered_map<uint64_t,unsigned> consumed;
     ~SplitVectorQuery(){
+        if(early_reads)split_counters.early_reads.fetch_add(early_reads,std::memory_order_relaxed);
+        if(ready_at_expansion)split_counters.ready_at_expansion.fetch_add(ready_at_expansion,std::memory_order_relaxed);
         if(polls){
             split_counters.window_polls+=polls;
             split_counters.window_pages+=window_pages;
@@ -126,17 +130,50 @@ public:
         for(auto it:consumed){uses+=it.second;multi+=it.second>=2;}
         split_counters.adj_reads+=consumed.size();split_counters.uses+=uses;split_counters.multi+=multi;
     }
+    struct Ticket {
+        Batch* page=nullptr;
+        unsigned offset=0;
+    };
+
+    // The deque owns every page through query completion, including completed reads.
+    Ticket locate(const PathSeedCache::VectorAddress& addr) {
+        for(auto& page:pages)
+            if(page.addr.fd==addr.fd && page.addr.offset==addr.offset)
+                return {&page,addr.slot_offset};
+        pages.push_back({addr,std::make_unique<Buffer>(),{},false});
+        return {&pages.back(),addr.slot_offset};
+    }
+
+    Ticket prepare(PathSeedCache& cache,uint64_t pos,unsigned slot) {
+        PathSeedCache::VectorAddress addr{};
+        if(!cache.vector_address(pos,slot,nullptr,addr))return {};
+        return locate(addr);
+    }
+
+    void submit_before_graph() {
+        auto before=reads;
+        submit_ready();
+        early_reads+=reads-before;
+    }
+
     template<class Finish>
-    void request(PathSeedCache& cache,uint64_t pos,unsigned slot,size_t idx,bool admit,char* dest,Finish& finish){
-        ++vectors;PathSeedCache::VectorAddress addr{};
-        if(!cache.vector_address(pos,slot,dest,addr)){++staging;finish(idx,dest,admit);return;}
-        for(auto& batch:pages){
-            if(batch.addr.fd!=addr.fd || batch.addr.offset!=addr.offset)continue;
-            if(batch.done)finish(idx,batch.data->bytes+addr.slot_offset,admit);
-            else batch.targets.push_back({idx,addr.slot_offset,admit});
-            return;
+    void request(Ticket ticket,PathSeedCache& cache,uint64_t pos,unsigned slot,
+                 size_t idx,bool admit,char* dest,Finish& finish) {
+        ++vectors;
+        if(!ticket.page){
+            // Resolve a page that was still staged when this beam was selected.
+            PathSeedCache::VectorAddress addr{};
+            if(!cache.vector_address(pos,slot,dest,addr)){
+                ++staging;
+                finish(idx,dest,admit);
+                return;
+            }
+            ticket=locate(addr);
         }
-        pages.push_back({addr,std::make_unique<Buffer>(),{{idx,addr.slot_offset,admit}},false});
+        if(ticket.page->done){
+            ++ready_at_expansion;
+            finish(idx,ticket.page->data->bytes+ticket.offset,admit);
+        }else ticket.page->targets.push_back({idx,ticket.offset,admit});
     }
     template<class Finish>void progress(bool drain,Finish& finish){
         if(outstanding) reap(false,finish);

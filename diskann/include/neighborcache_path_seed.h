@@ -1107,7 +1107,7 @@ public:
             std::lock_guard lock(vector_mu);
             auto it=vector_pending.find(pair);
             if(it!=vector_pending.end()){
-                memcpy(dest,it->second.bytes->data+byte,coordinate_bytes);
+                if(dest)memcpy(dest,it->second.bytes->data+byte,coordinate_bytes);
                 return false;
             }
         }

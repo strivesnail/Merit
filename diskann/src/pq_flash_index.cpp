@@ -1576,6 +1576,7 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
         uint64_t parent_dedup_own = UINT64_MAX;
         uint64_t split_page=UINT64_MAX;
         unsigned split_slot=0;
+        SplitVectorQuery::Ticket vector_ticket{};
         bool from_disk=false;
         bool resident = false;
         bool prepared = false;
@@ -1729,6 +1730,8 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
                 auto loc = _path_cache->lookup(id, candidate.nc_parent, path_worker, &parent_memo);
                 if(loc.owner==id && loc.p && (loc.lease || loc.credited>=0))
                     beam.back().parent_dedup_own=loc.p->pos;
+                if(loc.p)
+                    beam.back().vector_ticket=vec.prepare(*_path_cache,loc.p->pos,loc.slot);
                 if (loc.image.bytes)
                 {
                     if(classify)path_query.sources.push_back(loc.credited<0 ? node_diag::pf_other : (loc.credited==0 ? node_diag::pf_leaf : node_diag::pf_internal));
@@ -1776,6 +1779,7 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
                 query_scratch->disk_read_sector_order.push_back(sector);
         }
         beam_time.stop();
+        vec.submit_before_graph();
         if (!base_reads.empty() || !disk.empty())
         {
             residual::Scope read_time(residual::ReadPath);
@@ -1860,7 +1864,7 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             if(entry.split_page!=UINT64_MAX){
                 const size_t index=full_retset.size();
                 full_retset.emplace_back(id,0);
-                vec.request(*_path_cache,entry.split_page,entry.split_slot,index,entry.from_disk,
+                vec.request(entry.vector_ticket,*_path_cache,entry.split_page,entry.split_slot,index,entry.from_disk,
                             path_query.records.back().data.data(),complete_vector);
             }else full_retset.emplace_back(id, entry.prepared ? entry.distance : exact_distance(coords));
         }
