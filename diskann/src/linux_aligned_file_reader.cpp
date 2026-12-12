@@ -1,3 +1,4 @@
+#include "rotation_trial.h"
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT license.
 
@@ -16,7 +17,10 @@
 #include <vector>
 #include "tsl/robin_map.h"
 #include "utils.h"
+#include "linux_read_recovery.h"
 #define MAX_EVENTS 128
+
+thread_local uint64_t LinuxAlignedFileReader::replica_reads = 0;
 
 namespace
 {
@@ -226,7 +230,7 @@ void execute_io(io_context_t ctx, int fd, std::vector<AlignedRead> &read_reqs, i
 }
 
 void execute_io_multi(io_context_t ctx, std::vector<FdAlignedRead> &read_reqs, int graph_fd, int odd_fd,
-                      const std::function<void()> &work, uint64_t n_retries = 0)
+                      const std::function<void()> &work, const std::function<void()> &while_pending, uint64_t n_retries = 0)
 {
     if (read_reqs.empty())
         return;
@@ -262,7 +266,19 @@ void execute_io_multi(io_context_t ctx, std::vector<FdAlignedRead> &read_reqs, i
                 try { work(); }
                 catch (...) { work_error = std::current_exception(); }
             }
-            if (lat)
+            if (iter == 0 && while_pending && !work_error && !lat) {
+                timespec zero{};
+                long done;
+                do { done=io_getevents(ctx,0,n_ops,evts.data(),&zero); } while(done==-EINTR);
+                if(done<0) throw std::runtime_error("neighbor completion poll failed");
+                if(static_cast<uint64_t>(done)<n_ops) {
+                    try { while_pending(); }
+                    catch (...) { work_error=std::current_exception(); }
+                    const auto remaining=n_ops-done;
+                    auto got=wait_for_events(ctx,remaining,evts);
+                    ret=got<0 ? got : done+got;
+                } else ret=done;
+            } else if (lat)
                 ret = neighborcache_lat_wait(ctx, cb.data(), n_ops, evts, t0) ? (int64_t)n_ops : -1;
             else
                 ret = wait_for_events(ctx, n_ops, evts);
@@ -343,6 +359,7 @@ void LinuxAlignedFileReader::deregister_thread()
 
     lk.unlock();
     io_context_t ctx = this->get_ctx();
+    if (recovery) recovery->release_worker(ctx);
     io_destroy(ctx);
     //  assert(ret == 0);
     lk.lock();
@@ -357,6 +374,7 @@ void LinuxAlignedFileReader::deregister_all_threads()
     for (auto x = ctx_map.begin(); x != ctx_map.end(); x++)
     {
         io_context_t ctx = x.value();
+        if (recovery) recovery->release_worker(ctx);
         io_destroy(ctx);
         //  assert(ret == 0);
         //  lk.lock();
@@ -382,6 +400,18 @@ void LinuxAlignedFileReader::open(const std::string &fname)
             close();
             throw std::runtime_error("Cannot open odd graph stripe");
         }
+        const char *full = std::getenv("MERIT_RESCUE_GRAPH_FULL");
+        const char *odd_copy = std::getenv("MERIT_RESCUE_GRAPH_ODD");
+        if (full || odd_copy) {
+            try {
+                if (!full || !odd_copy) throw std::invalid_argument("Set both MERIT_RESCUE_GRAPH_FULL and MERIT_RESCUE_GRAPH_ODD");
+                recovery = std::make_unique<LinuxReadRecovery>(file_desc,odd_fd,full,odd_copy);
+            } catch (...) {
+                close();
+                throw;
+            }
+            std::cerr << "Dual-SSD read recovery enabled (190 us)" << std::endl;
+        }
         std::cerr << "Serving direct graph reads from even/odd stripes" << std::endl;
     } else {
         this->file_desc = ::open(fname.c_str(), flags);
@@ -393,6 +423,7 @@ void LinuxAlignedFileReader::open(const std::string &fname)
 
 void LinuxAlignedFileReader::close()
 {
+    recovery.reset();
     if (odd_fd >= 0) ::close(odd_fd);
     if (file_desc >= 0) ::close(file_desc);
     odd_fd = file_desc = -1;
@@ -405,18 +436,29 @@ void LinuxAlignedFileReader::read(std::vector<AlignedRead> &read_reqs, io_contex
         diskann::cout << "Async currently not supported in linux." << std::endl;
     }
     assert(this->file_desc != -1);
+    if (recovery && read_reqs.size() <= 8) {
+        std::vector<FdAlignedRead> pages;
+        pages.reserve(read_reqs.size());
+        for (auto& r : read_reqs) pages.emplace_back(file_desc,r.offset,r.len,r.buf);
+        if (recovery->read(pages,ctx,{},replica_reads)) return;
+    }
     execute_io(ctx, this->file_desc, read_reqs, odd_fd);
 }
 
 void LinuxAlignedFileReader::read_multi(std::vector<FdAlignedRead> &read_reqs, io_context_t &ctx)
 {
-    execute_io_multi(ctx, read_reqs, file_desc, odd_fd, {});
+    read_multi_with_work(read_reqs,ctx,{});
 }
 
 void LinuxAlignedFileReader::read_multi_with_work(std::vector<FdAlignedRead> &reqs, IOContext &ctx,
-                                                 const std::function<void()> &work)
+                                                 const std::function<void()> &work, const std::function<void()> &while_pending)
 {
-    execute_io_multi(ctx, reqs, file_desc, odd_fd, work);
+    uint64_t t=rotation_trial::now();
+    if (!(recovery && recovery->read(reqs,ctx,work,replica_reads)))
+        execute_io_multi(ctx, reqs, file_desc, odd_fd, work, while_pending);
+    uint64_t z = rotation_trial::now();
+    bool d7 = reqs.size()==7 && std::all_of(reqs.begin(),reqs.end(),[](const auto& r){return r.member_ids!=nullptr;});
+    rotation_trial::record(t,z,d7);
 }
 
 void neighborcache_io_latency_report()

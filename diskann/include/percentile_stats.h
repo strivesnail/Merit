@@ -37,6 +37,7 @@ struct QueryStats
     unsigned n_cache_hits = 0; // # cache_hits
     unsigned n_hops = 0;       // # search hops
     unsigned n_sector_cache_hits = 0; // query-local sector cache hits (no disk read)
+    unsigned n_replica_reads = 0;     // extra immutable-graph reads after the recovery deadline
     unsigned n_disk_reads = 0;        // actual disk read operations (frontier misses)
     unsigned n_neighborcache_disk_reads = 0;        // subset of n_disk_reads issued to the D-cache file
     unsigned n_neighborcache_dyn_hits = 0;      // nodes served from runtime-flushed d-cache pages

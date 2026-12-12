@@ -97,6 +97,10 @@ struct FdAlignedRead
     int fd = -1;
     AlignedRead read;
 
+    // Immutable D-page prefix used only by optional dual-SSD read recovery.
+    const uint32_t *member_ids = nullptr;
+    unsigned members = 0, record_width = 0, nodes_per_sector = 0;
+
     FdAlignedRead() = default;
     FdAlignedRead(int file_fd, uint64_t offset, uint64_t len, void *buf) : fd(file_fd), read(offset, len, buf)
     {
@@ -136,7 +140,8 @@ class AlignedFileReader
     // Readers may run work once after submission and before waiting. Callers
     // must also handle readers that complete the reads without running work.
     virtual void read_multi_with_work(std::vector<FdAlignedRead> &reqs, IOContext &ctx,
-                                      const std::function<void()> &)
+                                      const std::function<void()> &,
+                                      const std::function<void()> & = {})
     {
         read_multi(reqs, ctx);
     }

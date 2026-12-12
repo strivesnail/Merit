@@ -28,6 +28,7 @@
 #include "pq_scratch.h"
 #include "pq_flash_index.h"
 #include "cosine_similarity.h"
+#include "split_vector_query.h"
 #include "defaults.h"
 #include "neighborcache_lock_metrics.h"
 
@@ -1441,8 +1442,16 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
     const uint64_t num_sectors_per_node =
         _nnodes_per_sector > 0 ? 1 : DIV_ROUND_UP(_max_node_len, defaults::SECTOR_LEN);
 
+    auto *linux_reader = dynamic_cast<LinuxAlignedFileReader*>(reader.get());
+    const bool count_recovery_reads = stats && linux_reader && linux_reader->recovery_enabled();
+    uint64_t previous_replica_reads = count_recovery_reads ? linux_reader->thread_replica_reads() : 0;
     PathSeedCache::Query path_query;
+    const bool classify=_path_cache && node_diag::sampled();
     const int path_worker=_path_cache ? omp_get_thread_num() : 0;
+    auto admit_node = [this](uint32_t id, const char* record) {
+        auto pages = _nodes->admit(id, record);
+        if (!pages.empty()) _path_cache->node_evicted(pages);
+    };
     // query <-> PQ chunk centers distances
     _pq_table.preprocess_query(query_rotated); // center the query and rotate if
                                                // we have a rotation matrix
@@ -1564,6 +1573,10 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
     {
         Neighbor candidate;
         const char *record = nullptr;
+        uint64_t parent_dedup_own = UINT64_MAX;
+        uint64_t split_page=UINT64_MAX;
+        unsigned split_slot=0;
+        bool from_disk=false;
         bool resident = false;
         bool prepared = false;
         float distance = 0;
@@ -1613,6 +1626,32 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             return _disk_pq_table.inner_product(query_float, reinterpret_cast<uint8_t *>(data_buf));
         return _disk_pq_table.l2_distance(query_float, reinterpret_cast<uint8_t *>(data_buf));
     };
+    // The existing frontier dump is used as a full expansion trace only for validation.
+    static const bool audit_expansion=std::getenv("MERIT_SPLIT_AUDIT_EXPANSIONS")!=nullptr;
+    SplitVectorQuery vec;
+    auto attach_list=[&](ExpandedNode& entry,const PathSeedCache::Location& loc,bool read){
+        auto list=_path_cache->list(loc);
+        entry.static_neighbors={list[0],const_cast<uint32_t*>(list+1)};
+        entry.split_page=loc.p->pos; entry.split_slot=loc.slot;entry.from_disk=read;
+        if(loc.submitted)vec.consumed.try_emplace(loc.p->pos,0);
+        auto it=vec.consumed.find(loc.p->pos);
+        if(it!=vec.consumed.end())++it->second;
+    };
+    auto complete_vector=[&](size_t index,const char* coords,bool insert){
+        auto& rec=path_query.records.at(index);
+        if(rec.data.data()!=coords)memcpy(rec.data.data(),coords,_disk_bytes_per_point);
+        full_retset.at(index).distance=exact_distance(rec.data.data());
+        if(insert)admit_node(rec.node,rec.data.data());
+    };
+    // The read path may hold D-page pins. Delay N-cache mutations until it releases them.
+    std::vector<size_t> window_admissions;
+    const std::function<void()> score_previous=[&] {
+        auto finish=[&](size_t index,const char* coords,bool insert){
+            complete_vector(index,coords,false);
+            if(insert) window_admissions.push_back(index);
+        };
+        vec.window(finish);
+    };
     auto compute_resident = [&] {
         for (size_t i = 0; i < beam.size(); ++i)
         {
@@ -1620,7 +1659,7 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             if (!entry.resident) continue;
             auto [count, neighbors] = neighborhood(entry);
             if (count > _max_degree) continue; // Validated in expansion order below.
-            entry.distance = exact_distance(coordinates(entry));
+            if(entry.split_page==UINT64_MAX)entry.distance = exact_distance(coordinates(entry));
             if (!prefilter_pq && count)
                 compute_dists(neighbors, count, resident_pq.data() + i * _max_degree);
             entry.prepared = true;
@@ -1630,6 +1669,7 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
     const std::function<void()> prepare_resident = _path_cache ? std::function<void()>(compute_resident) : no_work;
     while (retset.has_unexpanded_node() && num_ios < io_limit)
     {
+        vec.begin_beam();
         beam.clear();
         disk.clear();
         disk_slots.clear();
@@ -1659,6 +1699,11 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             node_lookup.stop();
             if (node_hit)
             {
+                if(classify){
+                    const auto shadow=_path_cache->lookup(id,candidate.nc_parent,path_worker,nullptr,true);
+                    path_query.sources.push_back(shadow.credited<0 ? node_diag::n_other :
+                      (shadow.credited==0 ? node_diag::n_leaf : node_diag::n_internal));
+                }
                 beam.back().resident = true;
                 beam.back().record = copies[i].data();
                 if (stats)
@@ -1669,6 +1714,7 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             if (it != _nhood_cache.end())
             {
                 beam.back().resident = true;
+                if(classify)path_query.sources.push_back(node_diag::n_static);
                 beam.back().static_coords = _coord_cache.at(id);
                 beam.back().static_neighbors = it->second;
                 if (stats)
@@ -1681,11 +1727,15 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
                 if (stats)
                     ++stats->n_neighborcache_dcache_demand_probes;
                 auto loc = _path_cache->lookup(id, candidate.nc_parent, path_worker, &parent_memo);
+                if(loc.owner==id && loc.p && (loc.lease || loc.credited>=0))
+                    beam.back().parent_dedup_own=loc.p->pos;
                 if (loc.image.bytes)
                 {
+                    if(classify)path_query.sources.push_back(loc.credited<0 ? node_diag::pf_other : (loc.credited==0 ? node_diag::pf_leaf : node_diag::pf_internal));
                     pins.push_back(loc);
                     beam.back().resident = true;
-                    beam.back().record = _path_cache->record(loc);
+                    if(loc.p)attach_list(beam.back(),loc,false);
+                    else beam.back().record = _path_cache->record(loc);
                     if (stats)
                         ++stats->n_neighborcache_prefetch_hits;
                     continue;
@@ -1698,6 +1748,7 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
                         ++stats->n_neighborcache_dcache_seed_hits;
                         demand_pages.insert(loc.p->pos);
                     }
+                    if(classify)path_query.sources.push_back(loc.lease->role==0 ? node_diag::d_leaf : node_diag::d_internal);
                     disk.push_back({id, loc});
                     disk_slots.push_back(i);
                     if (stats && _record_hop_frontier)
@@ -1705,6 +1756,7 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
                     continue;
                 }
             }
+            if(classify)path_query.sources.push_back(node_diag::base);
             auto sector = get_node_sector(id);
             char *buffer = sector_scratch + base_reads.size() * num_sectors_per_node * defaults::SECTOR_LEN;
             base_reads.emplace_back(sector * defaults::SECTOR_LEN, num_sectors_per_node * defaults::SECTOR_LEN, buffer);
@@ -1712,7 +1764,7 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             sectors.push_back(sector);
             base_slots.push_back(i);
             query_scratch->read_sectors.insert(sector);
-            if (stats && _record_base_frontier)
+            if (stats && _record_base_frontier && !audit_expansion)
                 stats->base_frontier_nodes.push_back(id);
             if (stats && _record_hop_frontier)
             {
@@ -1730,7 +1782,8 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             io_timer.reset();
             unsigned d_reads = 0;
             const bool overlap = _path_cache && beam.size() > base_reads.size() + disk.size();
-            if (disk.empty() && !overlap)
+            const auto& idle_work=vec.window_available() ? score_previous : no_work;
+            if (disk.empty() && !overlap && !idle_work)
                 reader->read(base_reads, ctx);
             else
             {
@@ -1738,10 +1791,10 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
                 for (auto &r : base_reads)
                     combined.emplace_back(fd, r.offset, r.len, r.buf);
                 if (disk.empty())
-                    reader->read_multi_with_work(combined, ctx, prepare_resident);
+                    reader->read_multi_with_work(combined, ctx, overlap ? prepare_resident : no_work, idle_work);
                 else
                     d_reads = _path_cache->fetch(disk, path_worker, ctx, *reader, combined,
-                                                 overlap ? prepare_resident : no_work);
+                                                 overlap ? prepare_resident : no_work, idle_work);
             }
             num_ios += base_reads.size() + d_reads;
             if (stats)
@@ -1761,12 +1814,14 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             for (size_t j = 0; j < disk.size(); ++j)
             {
                 auto &r = disk[j];
-                auto raw = _path_cache->record(r.location);
-                beam[disk_slots[j]].record = raw;
-                residual::Scope admission(residual::NinsertD);
-                _nodes->admit(r.node, raw);
+                attach_list(beam[disk_slots[j]],r.location,true);
             }
         }
+        for(auto idx:window_admissions) {
+            const auto& record=path_query.records[idx];
+            admit_node(record.node,record.data.data());
+        }
+        window_admissions.clear();
         if (_hotness_profiler.enabled() && !base_slots.empty())
         {
             std::vector<uint32_t> base;
@@ -1789,18 +1844,32 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             {
                 residual::Scope capture(residual::PathRecord);
                 path_query.add(id, parent, coords, _disk_bytes_per_point, neighbors, count, _max_node_len);
+                path_query.records.back().own_page=entry.parent_dedup_own;
             }
             if (next_base < base_slots.size() && base_slots[next_base] == i)
             {
                 residual::Scope admission(residual::NinsertBase);
                 if (_nodes)
-                    _nodes->admit(id, entry.record);
+                    admit_node(id, entry.record);
                 ++next_base;
             }
+            if (stats && _record_base_frontier && audit_expansion) stats->base_frontier_nodes.push_back(id);
             _hotness_profiler.on_node_expand(id);
             if (parent != UINT32_MAX)
                 _hotness_profiler.on_directed_edge(parent, id);
-            full_retset.emplace_back(id, entry.prepared ? entry.distance : exact_distance(coords));
+            if(entry.split_page!=UINT64_MAX){
+                const size_t index=full_retset.size();
+                full_retset.emplace_back(id,0);
+                vec.request(*_path_cache,entry.split_page,entry.split_slot,index,entry.from_disk,
+                            path_query.records.back().data.data(),complete_vector);
+            }else full_retset.emplace_back(id, entry.prepared ? entry.distance : exact_distance(coords));
+        }
+        vec.progress(false,complete_vector);
+        for(size_t i=0; i<beam.size(); ++i) {
+            const auto& entry=beam[i];
+            const auto id=entry.candidate.id;
+            auto [count, ids]=neighborhood(entry);
+            const uint32_t* neighbors=ids;
             uint64_t size = count;
             cpu_timer.reset();
             bool prefiltered = prepare_pq_neighbors(neighbors, size);
@@ -1830,13 +1899,30 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             if (stats)
                 stats->cpu_us += cpu_timer.elapsed();
         }
+        // Keep any submitted pages in flight across the next hop.
         ++hops;
+    }
+    vec.finish_tail(complete_vector);
+    if(stats){
+        stats->n_disk_reads+=vec.reads;
+        stats->n_4k+=vec.reads;
+        stats->n_ios+=vec.reads;
+        stats->io_us+=vec.wait_ns/1000;
     }
     if (_path_cache)
     {
         residual::Scope commit_time(residual::Commit);
         pins.clear();
         disk.clear();
+        if(classify){
+            auto& q=path_query; if(q.sources.size()!=q.records.size())throw std::logic_error("audit sources");
+            std::vector<unsigned char> parent(q.records.size());
+            for(auto& r:q.records)if(r.parent!=UINT32_MAX)parent[q.index.at(r.parent)]=1;
+            unsigned w=node_diag::query_id/500000;
+            std::lock_guard lock(node_diag::gate);++node_diag::sampled_queries[w];
+            for(size_t i=0;i<q.records.size();++i)
+              ++node_diag::table[w][q.records[i].depth>=3][parent[i]][q.sources[i]];
+        }
         _path_cache->commit(path_query, path_worker, ctx);
     }
     // re-sort by distance
@@ -1892,6 +1978,12 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
         std::sort(full_retset.begin(), full_retset.end());
     }
 
+    if (count_recovery_reads) {
+        const auto extra = linux_reader->thread_replica_reads() - previous_replica_reads;
+        stats->n_disk_reads += extra;
+        stats->n_4k += extra;
+        stats->n_replica_reads += extra;
+    }
     // copy k_search values
     for (uint64_t i = 0; i < k_search; i++)
     {
@@ -2164,7 +2256,8 @@ void PQFlashIndex<T,LabelT>::enable_path_cache(uint64_t capacity,const std::stri
     const char* n=std::getenv("NEIGHBORCACHE_SHARED_PAGE_CACHE_PAGES");
     auto nodes=std::make_unique<NeighborCacheNodes>(capacity,_max_node_len);
     auto pages=std::make_unique<PathSeedCache>(prefix+"_pathseed.data",_max_node_len,n?std::stoul(n):3200,
-                                                neighborcache_pin_background_thread);
+                                                neighborcache_pin_background_thread,_nnodes_per_sector);
+    pages->set_node_cache(nodes.get(),_disk_bytes_per_point);
     _nodes=std::move(nodes);
     _path_cache=std::move(pages);
 }

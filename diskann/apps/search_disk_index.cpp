@@ -1,3 +1,5 @@
+#include "nrole_diag.h"
+#include "rotation_trial.h"
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT license.
 
@@ -13,6 +15,7 @@
 #include "hotness_profiler.h"
 #include "timer.h"
 #include "percentile_stats.h"
+#include "windowed_query_stats.h"
 #include "program_options_utils.hpp"
 #include "relayout_utils.h"
 
@@ -342,9 +345,9 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         query_result_ids[test_id].resize(recall_at * query_num);
         query_result_dists[test_id].resize(recall_at * query_num);
 
-        auto stats = new diskann::QueryStats[query_num];
+        merit_benchmark::WindowedQueryStats stats(query_num,!dump_hop_trace_path.empty() || !dump_base_nodes_path.empty());
 
-        std::vector<uint64_t> query_result_ids_64(recall_at * query_num);
+        std::vector<std::vector<uint64_t>> worker_ids(num_threads,std::vector<uint64_t>(recall_at));
         // Optional cold-start throughput trace. Each worker writes only its own
         // query slot; file IO and sorting are deferred until after the search.
         const char *timeline_path = std::getenv("NEIGHBORCACHE_QUERY_TIMELINE");
@@ -356,24 +359,38 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         const char *query_schedule = std::getenv("NEIGHBORCACHE_QUERY_SCHEDULE");
         const bool fixed_query_workers = query_schedule != nullptr && std::strcmp(query_schedule, "static") == 0;
         omp_set_schedule(fixed_query_workers ? omp_sched_static : omp_sched_dynamic, 1);
-        std::vector<int> query_workers(dump_query_stats_path.empty() ? 0 : query_num);
         diskann::cout << "Query scheduling: " << (fixed_query_workers ? "static,1" : "dynamic,1") << std::endl;
+        struct HitBin {std::array<uint64_t,4> attempts{},seeds{};uint64_t direct=0;};
+        const size_t windows=(query_num+499999)/500000;
+        std::vector<std::vector<HitBin>> hit_counts(num_threads,std::vector<HitBin>(windows));
+        std::atomic<uint64_t> completed_queries{0};
+        std::chrono::steady_clock::time_point previous_checkpoint=std::chrono::steady_clock::now();
+        uint64_t previous_writes=0;std::mutex checkpoint_mu;
+        rotation_trial::begin();
         auto s = std::chrono::high_resolution_clock::now();
 
+        for(size_t first=0;first<query_num;first+=stats.window_size()){
+        const auto end=std::min(query_num,first+stats.window_size());
 #pragma omp parallel for schedule(runtime)
-        for (int64_t i = 0; i < (int64_t)query_num; i++)
+        for (int64_t i = first; i < (int64_t)end; i++)
         {
 #ifndef _WINDOWS
             neighborcache_pin_this_query_thread();
 #endif
-            if (!query_workers.empty())
-                query_workers[i] = omp_get_thread_num();
+            const int worker=omp_get_thread_num();
+            auto& ids=worker_ids[worker];
+            auto& timing=stats.times(i);
+            timing.worker=worker;
+            node_diag::query_id=i;
+            timing.start=rotation_trial::now()-rotation_trial::start_ns.load();
+            diskann::eviction_hits={};
+            rotation_trial::queue_wait_ns=0; rotation_trial::merge_pages=0;
             if (!filtered_search)
             {
                 _pFlashIndex->cached_beam_search(query + (i * query_aligned_dim), recall_at, L,
-                                                 query_result_ids_64.data() + (i * recall_at),
+                                                 ids.data(),
                                                  query_result_dists[test_id].data() + (i * recall_at),
-                                                 optimized_beamwidth, use_reorder_data, stats + i);
+                                                 optimized_beamwidth, use_reorder_data, &stats.active(i));
             }
             else
             {
@@ -387,9 +404,29 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                     label_for_search = _pFlashIndex->get_converted_label(query_filters[i]);
                 }
                 _pFlashIndex->cached_beam_search(
-                    query + (i * query_aligned_dim), recall_at, L, query_result_ids_64.data() + (i * recall_at),
+                    query + (i * query_aligned_dim), recall_at, L, ids.data(),
                     query_result_dists[test_id].data() + (i * recall_at), optimized_beamwidth, true, label_for_search,
-                    use_reorder_data, stats + i);
+                    use_reorder_data, &stats.active(i));
+            }
+            timing.end=rotation_trial::now()-rotation_trial::start_ns.load();
+            timing.wait=rotation_trial::queue_wait_ns; timing.merge_pages=rotation_trial::merge_pages;
+            const auto ordinal=completed_queries.fetch_add(1,std::memory_order_relaxed);
+            auto& bin=hit_counts[worker][ordinal/500000];
+            for(size_t k=0;k<4;++k){
+                bin.attempts[k]+=diskann::eviction_hits.attempts[k];
+                bin.seeds[k]+=diskann::eviction_hits.seeds[k];
+            }
+            bin.direct+=diskann::eviction_hits.direct;
+            std::copy(ids.begin(),ids.end(),query_result_ids[test_id].data()+i*recall_at);
+            if((ordinal+1)%500000==0){
+                std::lock_guard checkpoint_lock(checkpoint_mu);
+                const auto now=std::chrono::steady_clock::now();
+                const auto nw=_pFlashIndex->completed_path_writes();
+                std::cout<<"checkpoint completed="<<completed_queries.load()<<" window_qps="
+                         <<500000/std::chrono::duration<double>(now-previous_checkpoint).count()
+                         <<" window_writes="<<nw-previous_writes<<" total_writes="<<nw
+                         <<" forwarded="<<_pFlashIndex->forwarded_hits()<<std::endl;
+                previous_writes=nw;previous_checkpoint=now;
             }
             if (trace_timeline)
             {
@@ -401,9 +438,37 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                     d_pages_snapshot[i] = _pFlashIndex->path_pages();
             }
         }
+            stats.seal(first,end);
+        }
         auto e = std::chrono::high_resolution_clock::now();
+        std::cout<<"query_stats_archive_bytes="<<stats.archived_bytes()<<std::endl;
         std::chrono::duration<double> diff = e - s;
         double qps = (1.0 * query_num) / (1.0 * diff.count());
+        if(test_id+1==Lvec.size()){
+            const auto drain_start=std::chrono::steady_clock::now();
+            const auto before=_pFlashIndex->completed_path_writes();
+            _pFlashIndex->drain_path_at_end();
+            const double drain=std::chrono::duration<double>(std::chrono::steady_clock::now()-drain_start).count();
+            std::cout<<"writeback_drain seconds="<<drain<<" extra_writes="<<_pFlashIndex->completed_path_writes()-before
+                     <<" qps_including_drain="<<query_num/(diff.count()+drain)<<std::endl;
+        }
+        rotation_trial::dump(rotation_trial::now());
+        std::ofstream out("eviction-counts.csv");
+        out<<"queries_end,queries,miss,prefetch_only,d_only,both,first_miss,first_prefetch,first_d,first_both,direct\n";
+        for(size_t i=0;i<query_num;i+=500000){
+            const auto hi=std::min(i+500000,query_num);
+            std::array<uint64_t,4> pushes{},seeds{};uint64_t direct=0;
+            for(const auto& worker:hit_counts){
+                const auto& bin=worker[i/500000];
+                direct+=bin.direct;
+                for(size_t k=0;k<4;++k){pushes[k]+=bin.attempts[k];seeds[k]+=bin.seeds[k];}
+            }
+            out<<hi<<','<<hi-i;
+            for(auto v:pushes)out<<','<<v;
+            for(auto v:seeds)out<<','<<v;
+            out<<','<<direct<<'\n';
+        }
+        out.close();
         if (trace_timeline)
         {
             const std::string path = std::string(timeline_path) + ".L" + std::to_string(L) + ".csv";
@@ -421,36 +486,30 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                           << " queries=" << query_num << " file=" << path << std::endl;
         }
 
-        diskann::convert_types<uint64_t, uint32_t>(query_result_ids_64.data(), query_result_ids[test_id].data(),
-                                                   query_num, recall_at);
 
-        auto mean_latency = diskann::get_mean_stats<float>(
-            stats, query_num, [](const diskann::QueryStats &stats) { return stats.total_us; });
+        auto mean_latency = stats.mean<float>(query_num, [](const diskann::QueryStats &stats) { return stats.total_us; });
 
-        auto latency_99 = diskann::get_percentile_stats<float>(
-            stats, query_num, 0.99, [](const diskann::QueryStats &stats) { return stats.total_us; });
+        auto latency_99 = stats.percentile<float>(query_num, 0.99, [](const diskann::QueryStats &stats) { return stats.total_us; });
 
-        auto mean_ios = diskann::get_mean_stats<uint32_t>(stats, query_num,
+        auto mean_ios = stats.mean<uint32_t>(query_num,
                                                           [](const diskann::QueryStats &stats) { return stats.n_ios; });
 
-        auto mean_pages = diskann::get_mean_stats<uint32_t>(
-            stats, query_num, [](const diskann::QueryStats &stats) { return stats.n_unique_sectors; });
+        auto mean_pages = stats.mean<uint32_t>(query_num, [](const diskann::QueryStats &stats) { return stats.n_unique_sectors; });
 
-        auto mean_disk_cache_pages = diskann::get_mean_stats<uint32_t>(
-            stats, query_num, [](const diskann::QueryStats &stats) { return stats.n_unique_neighborcache_sectors; });
+        auto mean_disk_cache_pages = stats.mean<uint32_t>(query_num, [](const diskann::QueryStats &stats) { return stats.n_unique_neighborcache_sectors; });
 
-        auto mean_dup_ios = diskann::get_mean_stats<uint32_t>(stats, query_num, [](const diskann::QueryStats &stats) {
+        auto mean_dup_ios = stats.mean<uint32_t>(query_num, [](const diskann::QueryStats &stats) {
             const unsigned unique_pages = stats.n_unique_sectors + stats.n_unique_neighborcache_sectors;
             return stats.n_ios > unique_pages ? stats.n_ios - unique_pages : 0u;
         });
 
-        auto mean_hops = diskann::get_mean_stats<uint32_t>(stats, query_num,
+        auto mean_hops = stats.mean<uint32_t>(query_num,
                                                            [](const diskann::QueryStats &stats) { return stats.n_hops; });
 
-        auto mean_cpuus = diskann::get_mean_stats<float>(stats, query_num,
+        auto mean_cpuus = stats.mean<float>(query_num,
                                                          [](const diskann::QueryStats &stats) { return stats.cpu_us; });
 
-        auto mean_io_us = diskann::get_mean_stats<float>(stats, query_num,
+        auto mean_io_us = stats.mean<float>(query_num,
                                                          [](const diskann::QueryStats &stats) { return stats.io_us; });
 
         double recall = 0;
@@ -485,18 +544,16 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         diskann::cout << std::setw(16) << mean_dup_ios;
         if (enable_query_sector_cache)
         {
-            auto mean_disk_reads = diskann::get_mean_stats<uint32_t>(
-                stats, query_num, [](const diskann::QueryStats &stats) { return stats.n_disk_reads; });
-            auto mean_sector_cache_hits = diskann::get_mean_stats<uint32_t>(
-                stats, query_num, [](const diskann::QueryStats &stats) { return stats.n_sector_cache_hits; });
-            auto mean_io_us_per_disk_read = diskann::get_mean_stats<float>(stats, query_num, [](const diskann::QueryStats &s) {
+            auto mean_disk_reads = stats.mean<uint32_t>(query_num, [](const diskann::QueryStats &stats) { return stats.n_disk_reads; });
+            auto mean_sector_cache_hits = stats.mean<uint32_t>(query_num, [](const diskann::QueryStats &stats) { return stats.n_sector_cache_hits; });
+            auto mean_io_us_per_disk_read = stats.mean<float>(query_num, [](const diskann::QueryStats &s) {
                 return s.n_disk_reads > 0 ? (s.io_us / (float)s.n_disk_reads) : 0.f;
             });
-            auto mean_abs_sector_jump = diskann::get_mean_stats<double>(stats, query_num, [](const diskann::QueryStats &s) {
+            auto mean_abs_sector_jump = stats.mean<double>(query_num, [](const diskann::QueryStats &s) {
                 return s.n_sector_jump_samples > 0 ? ((double)s.sum_abs_sector_jump / (double)s.n_sector_jump_samples)
                                                    : 0.0;
             });
-            auto mean_local_jump_pct = diskann::get_mean_stats<double>(stats, query_num, [](const diskann::QueryStats &s) {
+            auto mean_local_jump_pct = stats.mean<double>(query_num, [](const diskann::QueryStats &s) {
                 return s.n_sector_jump_samples > 0
                            ? (100.0 * (double)s.n_sector_jump_le8 / (double)s.n_sector_jump_samples)
                            : 0.0;
@@ -513,14 +570,13 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         diskann::cout << std::endl;
         if (enable_query_sector_cache)
         {
-            auto mean_max_jump = diskann::get_mean_stats<double>(
-                stats, query_num, [](const diskann::QueryStats &s) { return (double)s.max_sector_jump; });
-            auto mean_intra_batch_spread = diskann::get_mean_stats<double>(stats, query_num, [](const diskann::QueryStats &s) {
+            auto mean_max_jump = stats.mean<double>(query_num, [](const diskann::QueryStats &s) { return (double)s.max_sector_jump; });
+            auto mean_intra_batch_spread = stats.mean<double>(query_num, [](const diskann::QueryStats &s) {
                 return s.n_intra_batch_spread_samples > 0
                            ? ((double)s.sum_intra_batch_spread / (double)s.n_intra_batch_spread_samples)
                            : 0.0;
             });
-            auto mean_abs_sector_jump = diskann::get_mean_stats<double>(stats, query_num, [](const diskann::QueryStats &s) {
+            auto mean_abs_sector_jump = stats.mean<double>(query_num, [](const diskann::QueryStats &s) {
                 return s.n_sector_jump_samples > 0 ? ((double)s.sum_abs_sector_jump / (double)s.n_sector_jump_samples)
                                                    : 0.0;
             });
@@ -591,7 +647,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                 qout << "query_id,total_us,io_us,cpu_us,n_ios,n_base_pages,n_disk_cache_pages,n_mem_hits,"
                         "n_disk_reads,n_hops,max_sector_jump,n_neighborcache_dyn_hits,n_neighborcache_prefetch_hits,"
                         "n_neighborcache_dcache_seed_hits,n_beam_lookups,n_neighborcache_dyn_disk_reads,n_cmps,"
-                        "n_neighborcache_dcache_demand_probes,n_neighborcache_dcache_demand_hits,query_worker\n";
+                        "n_neighborcache_dcache_demand_probes,n_neighborcache_dcache_demand_hits,query_worker,n_replica_reads,start_ns,end_ns,full_queue_ns,merge_read_pages\n";
                 for (size_t qi = 0; qi < query_num; qi++)
                 {
                     const auto &s = stats[qi];
@@ -602,7 +658,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                          << s.n_neighborcache_dcache_seed_hits << ',' << s.n_beam_lookups << ','
                          << s.n_neighborcache_dyn_disk_reads << ',' << s.n_cmps << ','
                          << s.n_neighborcache_dcache_demand_probes << ',' << s.n_neighborcache_dcache_demand_hits
-                         << ',' << query_workers[qi] << '\n';
+                         << ',' << stats.times(qi).worker << ',' << s.n_replica_reads << ',' << stats.times(qi).start << ',' << stats.times(qi).end << ',' << stats.times(qi).wait << ',' << stats.times(qi).merge_pages << '\n';
                 }
                 qout.close();
                 diskann::cout << "      per-query stats written to " << dump_query_stats_path << std::endl;
@@ -664,7 +720,6 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                 diskann::cout << "      hop-frontier trace written to " << dump_hop_trace_path << std::endl;
             }
         }
-        delete[] stats;
     }
 
     log_rss("after_search");

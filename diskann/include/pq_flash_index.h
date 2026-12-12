@@ -52,6 +52,9 @@ template <typename T, typename LabelT = uint32_t> class PQFlashIndex
     DISKANN_DLLEXPORT PQFlashIndex(std::shared_ptr<AlignedFileReader> &fileReader,
                                    diskann::Metric metric = diskann::Metric::L2);
     DISKANN_DLLEXPORT ~PQFlashIndex();
+    void drain_path_at_end(){if(_path_cache)_path_cache->drain_at_end();}
+    uint64_t completed_path_writes()const{return _path_cache?_path_cache->write_count():0;}
+    uint64_t forwarded_hits()const{return _path_cache?_path_cache->forwarded_count():0;}
     size_t path_waiting_pages() { return _path_cache ? _path_cache->waiting_pages() : 0; }
 
 #ifdef EXEC_ENV_OLS
