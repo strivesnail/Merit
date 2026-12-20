@@ -9,7 +9,7 @@ inline std::mutex gate;
 using Matrix=uint64_t[2][2][source_count];
 inline Matrix table[10]{};
 inline uint64_t sampled_queries[10]{};
-inline bool sampled(){return query_id!=UINT32_MAX && query_id%32==11;}
+inline bool sampled(){return query_id < 5000000 && query_id%32==11;}
 inline void report(){
  for(unsigned w=0;w<10;++w)for(unsigned deep=0;deep<2;++deep)for(unsigned parent=0;parent<2;++parent){
    std::printf("node_role window=%u queries=%lu deep=%u parent=%u sources=",w,sampled_queries[w],deep,parent);

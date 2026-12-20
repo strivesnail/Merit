@@ -1,5 +1,7 @@
 # Dynamic D-cache quotas and parent-copy deduplication
 
+For navigation and the default PipeANN scheduler, use the [main search example](../../../../README.md#search). The historical measurements below used the medoid and the full N-cache budget.
+
 Prepare the measured DiskANN driver from the repository root.
 
 ```sh

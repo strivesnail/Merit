@@ -35,6 +35,7 @@
 #include "windows_aligned_file_reader.h"
 #else
 #include "linux_aligned_file_reader.h"
+#include "pipe_search.h"
 #include <pthread.h>
 #include <sched.h>
 #include <cerrno>
@@ -1382,8 +1383,8 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
 {
 
     uint64_t num_sector_per_nodes = DIV_ROUND_UP(_max_node_len, defaults::SECTOR_LEN);
-    if (beam_width > num_sector_per_nodes * defaults::MAX_N_SECTOR_READS)
-        throw ANNException("Beamwidth can not be higher than defaults::MAX_N_SECTOR_READS", -1, __FUNCSIG__, __FILE__,
+    if (beam_width == 0 || beam_width > num_sector_per_nodes * defaults::MAX_N_SECTOR_READS)
+        throw ANNException("Beamwidth must be positive and within the sector read limit", -1, __FUNCSIG__, __FILE__,
                            __LINE__);
 
     ScratchStoreManager<SSDThreadData<T>> manager(this->_thread_data);
@@ -1441,8 +1442,10 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
     const uint64_t num_sectors_per_node =
         _nnodes_per_sector > 0 ? 1 : DIV_ROUND_UP(_max_node_len, defaults::SECTOR_LEN);
 
+    auto *linux_reader = dynamic_cast<LinuxAlignedFileReader *>(reader.get());
     PathSeedCache::Query path_query;
     const int path_worker=_path_cache ? omp_get_thread_num() : 0;
+    auto admit_node = [this](uint32_t id, const char *record) { _nodes->admit(id, record); };
     // query <-> PQ chunk centers distances
     _pq_table.preprocess_query(query_rotated); // center the query and rotate if
                                                // we have a rotation matrix
@@ -1573,30 +1576,8 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
     std::vector<std::vector<char>> copies;
     if (_nodes)
         copies.resize(beam_width, std::vector<char>(_max_node_len));
-    std::vector<ExpandedNode> beam;
-    std::vector<PathSeedCache::Request> disk;
-    std::vector<size_t> disk_slots;
-    std::vector<PathSeedCache::Location> pins;
-    std::vector<AlignedRead> base_reads;
-    std::vector<uint64_t> sectors;
-    std::vector<size_t> base_slots;
-    std::vector<FdAlignedRead> combined;
     PathSeedCache::ParentMemo parent_memo;
     std::vector<float> resident_pq;
-    if (_path_cache)
-    {
-        disk.reserve(beam_width);
-        disk_slots.reserve(beam_width);
-        pins.reserve(beam_width);
-        combined.reserve(beam_width);
-        if (!prefilter_pq)
-            resident_pq.resize(size_t(beam_width) * _max_degree);
-    }
-    beam.reserve(beam_width);
-    base_reads.reserve(beam_width);
-    sectors.reserve(beam_width);
-    base_slots.reserve(beam_width);
-
     auto coordinates = [](const ExpandedNode &entry) {
         return entry.record ? entry.record : reinterpret_cast<const char *>(entry.static_coords);
     };
@@ -1613,230 +1594,302 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
             return _disk_pq_table.inner_product(query_float, reinterpret_cast<uint8_t *>(data_buf));
         return _disk_pq_table.l2_distance(query_float, reinterpret_cast<uint8_t *>(data_buf));
     };
-    auto compute_resident = [&] {
-        for (size_t i = 0; i < beam.size(); ++i)
+    // Keep cache lookup and candidate insertion identical across both schedulers.
+    auto lookup = [&](ExpandedNode &entry, size_t i) -> PathSeedCache::Location {
+        const auto &candidate = entry.candidate;
+        const auto id = candidate.id;
+        if (stats)
+            ++stats->n_beam_lookups;
+        if (_count_visited_nodes)
+            reinterpret_cast<std::atomic<uint32_t> &>(_node_visit_counter[id].second).fetch_add(1);
+        residual::Scope node_lookup(residual::Nlookup);
+        bool node_hit = _nodes && _nodes->lookup(id, copies[i].data());
+        node_lookup.stop();
+        if (node_hit)
         {
-            auto &entry = beam[i];
-            if (!entry.resident) continue;
-            auto [count, neighbors] = neighborhood(entry);
-            if (count > _max_degree) continue; // Validated in expansion order below.
-            entry.distance = exact_distance(coordinates(entry));
-            if (!prefilter_pq && count)
-                compute_dists(neighbors, count, resident_pq.data() + i * _max_degree);
-            entry.prepared = true;
-        }
-    };
-    const std::function<void()> no_work;
-    const std::function<void()> prepare_resident = _path_cache ? std::function<void()>(compute_resident) : no_work;
-    while (retset.has_unexpanded_node() && num_ios < io_limit)
-    {
-        beam.clear();
-        disk.clear();
-        disk_slots.clear();
-        pins.clear();
-        base_reads.clear();
-        sectors.clear();
-        base_slots.clear();
-        combined.clear();
-        if (stats && _record_hop_frontier)
-        {
-            stats->hop_frontier_trace.emplace_back();
-            stats->hop_frontier_trace.back().hop = hops;
-        }
-        residual::Scope beam_time(residual::Beam);
-        while (beam.size() < beam_width && retset.has_unexpanded_node())
-        {
-            auto candidate = retset.closest_unexpanded();
-            const auto id = candidate.id;
-            const size_t i = beam.size();
-            beam.push_back({candidate});
+            entry.resident = true;
+            entry.record = copies[i].data();
             if (stats)
-                ++stats->n_beam_lookups;
-            if (_count_visited_nodes)
-                reinterpret_cast<std::atomic<uint32_t> &>(_node_visit_counter[id].second).fetch_add(1);
-            residual::Scope node_lookup(residual::Nlookup);
-            bool node_hit = _nodes && _nodes->lookup(id, copies[i].data());
-            node_lookup.stop();
-            if (node_hit)
+                ++stats->n_cache_hits;
+            return {};
+        }
+        auto it = _nhood_cache.find(id);
+        if (it != _nhood_cache.end())
+        {
+            entry.resident = true;
+            entry.static_coords = _coord_cache.at(id);
+            entry.static_neighbors = it->second;
+            if (stats)
+                ++stats->n_cache_hits;
+            return {};
+        }
+        if (_path_cache)
+        {
+            residual::Scope directory_lookup(residual::Dlookup);
+            if (stats)
+                ++stats->n_neighborcache_dcache_demand_probes;
+            auto loc = _path_cache->lookup(id, candidate.nc_parent, path_worker, &parent_memo);
+            if (loc.image.bytes)
             {
-                beam.back().resident = true;
-                beam.back().record = copies[i].data();
+                entry.resident = true;
+                entry.record = _path_cache->record(loc);
                 if (stats)
-                    ++stats->n_cache_hits;
-                continue;
+                    ++stats->n_neighborcache_prefetch_hits;
+                return loc;
             }
-            auto it = _nhood_cache.find(id);
-            if (it != _nhood_cache.end())
+            if (loc.p)
             {
-                beam.back().resident = true;
-                beam.back().static_coords = _coord_cache.at(id);
-                beam.back().static_neighbors = it->second;
                 if (stats)
-                    ++stats->n_cache_hits;
-                continue;
-            }
-            if (_path_cache)
-            {
-                residual::Scope directory_lookup(residual::Dlookup);
-                if (stats)
-                    ++stats->n_neighborcache_dcache_demand_probes;
-                auto loc = _path_cache->lookup(id, candidate.nc_parent, path_worker, &parent_memo);
-                if (loc.image.bytes)
                 {
-                    pins.push_back(loc);
-                    beam.back().resident = true;
-                    beam.back().record = _path_cache->record(loc);
-                    if (stats)
-                        ++stats->n_neighborcache_prefetch_hits;
+                    ++stats->n_neighborcache_dcache_demand_hits;
+                    ++stats->n_neighborcache_dcache_seed_hits;
+                    demand_pages.insert(loc.p->pos);
+                }
+                return loc;
+            }
+        }
+        return {};
+    };
+    auto expand_node = [&](const ExpandedNode &entry, size_t i, bool base_read) {
+        uint32_t id = entry.candidate.id, parent = entry.candidate.nc_parent;
+        const char *coords = coordinates(entry);
+        auto [count, ids] = neighborhood(entry);
+        const uint32_t *neighbors = ids;
+        if (count > _max_degree)
+            throw std::runtime_error("Invalid cached neighborhood");
+        if (_path_cache)
+        {
+            residual::Scope capture(residual::PathRecord);
+            path_query.add(id, parent, coords, _disk_bytes_per_point, neighbors, count, _max_node_len);
+        }
+        if (base_read)
+        {
+            residual::Scope admission(residual::NinsertBase);
+            if (_nodes)
+                admit_node(id, entry.record);
+        }
+        _hotness_profiler.on_node_expand(id);
+        if (parent != UINT32_MAX)
+            _hotness_profiler.on_directed_edge(parent, id);
+        full_retset.emplace_back(id, entry.prepared ? entry.distance : exact_distance(coords));
+        uint64_t size = count;
+        cpu_timer.reset();
+        bool prefiltered = prepare_pq_neighbors(neighbors, size);
+        const float *distances = dist_scratch;
+        if (entry.prepared && !prefilter_pq && size)
+            distances = resident_pq.data() + i * _max_degree;
+        else
+            compute_dists(neighbors, size, dist_scratch);
+        if (stats)
+            stats->n_cmps += size;
+        for (size_t j = 0; j < size; ++j)
+        {
+            uint32_t child = neighbors[j];
+            if (!prefiltered && !visited.insert(child).second)
+                continue;
+            _hotness_profiler.on_node_visit(child);
+            if (!use_filter && _dummy_pts.count(child))
+                continue;
+            if (use_filter && !point_has_label(child, filter_label) &&
+                (!_use_universal_label || !point_has_label(child, _universal_filter_label)))
+                continue;
+            Neighbor candidate(child, distances[j]);
+            candidate.nc_parent = id;
+            retset.insert(candidate);
+            ++cmps;
+        }
+        if (stats)
+            stats->cpu_us += cpu_timer.elapsed();
+    };
+
+    static const bool pipeline_enabled = [] {
+        const char *value = std::getenv("MERIT_PIPEANN");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    const bool use_pipeline = pipeline_enabled && _mem_index && _path_cache && _nodes && linux_reader &&
+                              !use_filter && !_record_hop_frontier && !_record_base_frontier &&
+                              !_hotness_profiler.enabled() && _nhood_cache.empty() && io_limit == UINT32_MAX &&
+                              defaults::SECTOR_LEN == pipeline::page_bytes && num_sectors_per_node == 1;
+    if (use_pipeline)
+    {
+        auto graph_read = [&](ExpandedNode &entry, size_t i, iocb &cb) {
+            const auto id = entry.candidate.id;
+            const auto sector = get_node_sector(id);
+            char *buffer = sector_scratch + i * defaults::SECTOR_LEN;
+            linux_reader->prepare_graph_read(cb, {sector * defaults::SECTOR_LEN, defaults::SECTOR_LEN, buffer});
+            entry.record = offset_to_node(buffer, id);
+            query_scratch->read_sectors.insert(sector);
+            if (stats && _query_sector_cache_enabled)
+                query_scratch->disk_read_sector_order.push_back(sector);
+        };
+        auto expand = [&](const ExpandedNode &entry, bool base_read) {
+            if (!base_read && !entry.resident)
+                admit_node(entry.candidate.id, entry.record);
+            expand_node(entry, 0, base_read);
+        };
+        pipeline::search<ExpandedNode>(ctx, beam_width, *_path_cache, path_worker, retset, lookup, graph_read, expand,
+                                       stats);
+    }
+    else
+    {
+        std::vector<ExpandedNode> beam;
+        std::vector<PathSeedCache::Request> disk;
+        std::vector<size_t> disk_slots;
+        std::vector<PathSeedCache::Location> pins;
+        std::vector<AlignedRead> base_reads;
+        std::vector<uint64_t> sectors;
+        std::vector<size_t> base_slots;
+        std::vector<FdAlignedRead> combined;
+        if (_path_cache)
+        {
+            disk.reserve(beam_width);
+            disk_slots.reserve(beam_width);
+            pins.reserve(beam_width);
+            combined.reserve(beam_width);
+            if (!prefilter_pq)
+                resident_pq.resize(size_t(beam_width) * _max_degree);
+        }
+        beam.reserve(beam_width);
+        base_reads.reserve(beam_width);
+        sectors.reserve(beam_width);
+        base_slots.reserve(beam_width);
+
+        auto compute_resident = [&] {
+            for (size_t i = 0; i < beam.size(); ++i)
+            {
+                auto &entry = beam[i];
+                if (!entry.resident) continue;
+                auto [count, neighbors] = neighborhood(entry);
+                if (count > _max_degree) continue; // Validated in expansion order below.
+                entry.distance = exact_distance(coordinates(entry));
+                if (!prefilter_pq && count)
+                    compute_dists(neighbors, count, resident_pq.data() + i * _max_degree);
+                entry.prepared = true;
+            }
+        };
+        const std::function<void()> no_work;
+        const std::function<void()> prepare_resident = _path_cache ? std::function<void()>(compute_resident) : no_work;
+        while (retset.has_unexpanded_node() && num_ios < io_limit)
+        {
+            beam.clear();
+            disk.clear();
+            disk_slots.clear();
+            pins.clear();
+            base_reads.clear();
+            sectors.clear();
+            base_slots.clear();
+            combined.clear();
+            if (stats && _record_hop_frontier)
+            {
+                stats->hop_frontier_trace.emplace_back();
+                stats->hop_frontier_trace.back().hop = hops;
+            }
+            residual::Scope beam_time(residual::Beam);
+            while (beam.size() < beam_width && retset.has_unexpanded_node())
+            {
+                auto candidate = retset.closest_unexpanded();
+                const auto id = candidate.id;
+                const size_t i = beam.size();
+                beam.push_back({candidate});
+                auto loc = lookup(beam.back(), i);
+                if (beam.back().resident)
+                {
+                    if (loc.image.bytes)
+                        pins.push_back(std::move(loc));
                     continue;
                 }
                 if (loc.p)
                 {
-                    if (stats)
-                    {
-                        ++stats->n_neighborcache_dcache_demand_hits;
-                        ++stats->n_neighborcache_dcache_seed_hits;
-                        demand_pages.insert(loc.p->pos);
-                    }
-                    disk.push_back({id, loc});
+                    disk.push_back({id, std::move(loc)});
                     disk_slots.push_back(i);
                     if (stats && _record_hop_frontier)
                         stats->hop_frontier_trace.back().neighborcache_nodes.push_back(id);
                     continue;
                 }
+                auto sector = get_node_sector(id);
+                char *buffer = sector_scratch + base_reads.size() * num_sectors_per_node * defaults::SECTOR_LEN;
+                base_reads.emplace_back(sector * defaults::SECTOR_LEN, num_sectors_per_node * defaults::SECTOR_LEN, buffer);
+                beam.back().record = offset_to_node(buffer, id);
+                sectors.push_back(sector);
+                base_slots.push_back(i);
+                query_scratch->read_sectors.insert(sector);
+                if (stats && _record_base_frontier)
+                    stats->base_frontier_nodes.push_back(id);
+                if (stats && _record_hop_frontier)
+                {
+                    auto &trace = stats->hop_frontier_trace.back();
+                    trace.base_nodes.push_back(id);
+                    trace.physical_reads.push_back({false, sector, static_cast<uint16_t>(num_sectors_per_node)});
+                }
+                if (stats && _query_sector_cache_enabled)
+                    query_scratch->disk_read_sector_order.push_back(sector);
             }
-            auto sector = get_node_sector(id);
-            char *buffer = sector_scratch + base_reads.size() * num_sectors_per_node * defaults::SECTOR_LEN;
-            base_reads.emplace_back(sector * defaults::SECTOR_LEN, num_sectors_per_node * defaults::SECTOR_LEN, buffer);
-            beam.back().record = offset_to_node(buffer, id);
-            sectors.push_back(sector);
-            base_slots.push_back(i);
-            query_scratch->read_sectors.insert(sector);
-            if (stats && _record_base_frontier)
-                stats->base_frontier_nodes.push_back(id);
-            if (stats && _record_hop_frontier)
+            beam_time.stop();
+            if (!base_reads.empty() || !disk.empty())
             {
-                auto &trace = stats->hop_frontier_trace.back();
-                trace.base_nodes.push_back(id);
-                trace.physical_reads.push_back({false, sector, static_cast<uint16_t>(num_sectors_per_node)});
-            }
-            if (stats && _query_sector_cache_enabled)
-                query_scratch->disk_read_sector_order.push_back(sector);
-        }
-        beam_time.stop();
-        if (!base_reads.empty() || !disk.empty())
-        {
-            residual::Scope read_time(residual::ReadPath);
-            io_timer.reset();
-            unsigned d_reads = 0;
-            const bool overlap = _path_cache && beam.size() > base_reads.size() + disk.size();
-            if (disk.empty() && !overlap)
-                reader->read(base_reads, ctx);
-            else
-            {
-                int fd = static_cast<LinuxAlignedFileReader *>(reader.get())->get_file_desc();
-                for (auto &r : base_reads)
-                    combined.emplace_back(fd, r.offset, r.len, r.buf);
-                if (disk.empty())
-                    reader->read_multi_with_work(combined, ctx, prepare_resident);
+                residual::Scope read_time(residual::ReadPath);
+                io_timer.reset();
+                unsigned d_reads = 0;
+                const bool overlap = _path_cache && beam.size() > base_reads.size() + disk.size();
+                if (disk.empty() && !overlap)
+                    reader->read(base_reads, ctx);
                 else
-                    d_reads = _path_cache->fetch(disk, path_worker, ctx, *reader, combined,
-                                                 overlap ? prepare_resident : no_work);
+                {
+                    int fd = static_cast<LinuxAlignedFileReader *>(reader.get())->get_file_desc();
+                    for (auto &r : base_reads)
+                        combined.emplace_back(fd, r.offset, r.len, r.buf);
+                    if (disk.empty())
+                        reader->read_multi_with_work(combined, ctx, prepare_resident);
+                    else
+                        d_reads = _path_cache->fetch(disk, path_worker, ctx, *reader, combined,
+                                                     overlap ? prepare_resident : no_work);
+                }
+                num_ios += base_reads.size() + d_reads;
+                if (stats)
+                {
+                    auto elapsed = io_timer.elapsed();
+                    stats->io_us += elapsed;
+                    stats->n_disk_reads += base_reads.size() + d_reads;
+                    stats->n_ios += base_reads.size() + disk.size();
+                    stats->n_4k += base_reads.size() * num_sectors_per_node + d_reads;
+                    stats->n_neighborcache_dyn_disk_reads += d_reads;
+                    stats->n_neighborcache_disk_reads += d_reads;
+                    stats->n_neighborcache_dyn_hits += disk.size();
+                    ++stats->n_hops;
+                    if (!sectors.empty())
+                        record_disk_read_batch_stats(stats, elapsed, sectors, get_node_sector(_num_points - 1));
+                }
+                for (size_t j = 0; j < disk.size(); ++j)
+                {
+                    auto &r = disk[j];
+                    auto raw = _path_cache->record(r.location);
+                    beam[disk_slots[j]].record = raw;
+                    residual::Scope admission(residual::NinsertD);
+                    admit_node(r.node, raw);
+                }
             }
-            num_ios += base_reads.size() + d_reads;
-            if (stats)
+            if (_hotness_profiler.enabled() && !base_slots.empty())
             {
-                auto elapsed = io_timer.elapsed();
-                stats->io_us += elapsed;
-                stats->n_disk_reads += base_reads.size() + d_reads;
-                stats->n_ios += base_reads.size() + disk.size();
-                stats->n_4k += base_reads.size() * num_sectors_per_node + d_reads;
-                stats->n_neighborcache_dyn_disk_reads += d_reads;
-                stats->n_neighborcache_disk_reads += d_reads;
-                stats->n_neighborcache_dyn_hits += disk.size();
-                ++stats->n_hops;
-                if (!sectors.empty())
-                    record_disk_read_batch_stats(stats, elapsed, sectors, get_node_sector(_num_points - 1));
+                std::vector<uint32_t> base;
+                for (auto i : base_slots)
+                    base.push_back(beam[i].candidate.id);
+                _hotness_profiler.on_neighborcache_hop_frontier(base);
             }
-            for (size_t j = 0; j < disk.size(); ++j)
+            residual::Scope expansion(residual::Expand);
+            size_t next_base = 0;
+            for (size_t i = 0; i < beam.size(); ++i)
             {
-                auto &r = disk[j];
-                auto raw = _path_cache->record(r.location);
-                beam[disk_slots[j]].record = raw;
-                residual::Scope admission(residual::NinsertD);
-                _nodes->admit(r.node, raw);
+                const auto &entry = beam[i];
+                const bool base_read = next_base < base_slots.size() && base_slots[next_base] == i;
+                next_base += base_read;
+                expand_node(entry, i, base_read);
             }
+            ++hops;
         }
-        if (_hotness_profiler.enabled() && !base_slots.empty())
-        {
-            std::vector<uint32_t> base;
-            for (auto i : base_slots)
-                base.push_back(beam[i].candidate.id);
-            _hotness_profiler.on_neighborcache_hop_frontier(base);
-        }
-        residual::Scope expansion(residual::Expand);
-        size_t next_base = 0;
-        for (size_t i = 0; i < beam.size(); ++i)
-        {
-            const auto &entry = beam[i];
-            uint32_t id = entry.candidate.id, parent = entry.candidate.nc_parent;
-            const char *coords = coordinates(entry);
-            auto [count, ids] = neighborhood(entry);
-            const uint32_t *neighbors = ids;
-            if (count > _max_degree)
-                throw std::runtime_error("Invalid cached neighborhood");
-            if (_path_cache)
-            {
-                residual::Scope capture(residual::PathRecord);
-                path_query.add(id, parent, coords, _disk_bytes_per_point, neighbors, count, _max_node_len);
-            }
-            if (next_base < base_slots.size() && base_slots[next_base] == i)
-            {
-                residual::Scope admission(residual::NinsertBase);
-                if (_nodes)
-                    _nodes->admit(id, entry.record);
-                ++next_base;
-            }
-            _hotness_profiler.on_node_expand(id);
-            if (parent != UINT32_MAX)
-                _hotness_profiler.on_directed_edge(parent, id);
-            full_retset.emplace_back(id, entry.prepared ? entry.distance : exact_distance(coords));
-            uint64_t size = count;
-            cpu_timer.reset();
-            bool prefiltered = prepare_pq_neighbors(neighbors, size);
-            const float *distances = dist_scratch;
-            if (entry.prepared && !prefilter_pq && size)
-                distances = resident_pq.data() + i * _max_degree;
-            else
-                compute_dists(neighbors, size, dist_scratch);
-            if (stats)
-                stats->n_cmps += size;
-            for (size_t j = 0; j < size; ++j)
-            {
-                uint32_t child = neighbors[j];
-                if (!prefiltered && !visited.insert(child).second)
-                    continue;
-                _hotness_profiler.on_node_visit(child);
-                if (!use_filter && _dummy_pts.count(child))
-                    continue;
-                if (use_filter && !point_has_label(child, filter_label) &&
-                    (!_use_universal_label || !point_has_label(child, _universal_filter_label)))
-                    continue;
-                Neighbor candidate(child, distances[j]);
-                candidate.nc_parent = id;
-                retset.insert(candidate);
-                ++cmps;
-            }
-            if (stats)
-                stats->cpu_us += cpu_timer.elapsed();
-        }
-        ++hops;
     }
     if (_path_cache)
     {
         residual::Scope commit_time(residual::Commit);
-        pins.clear();
-        disk.clear();
         _path_cache->commit(path_query, path_worker, ctx);
     }
     // re-sort by distance

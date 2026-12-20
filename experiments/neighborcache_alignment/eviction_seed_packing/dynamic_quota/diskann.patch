@@ -15,7 +15,7 @@
              rotation_trial::queue_wait_ns=0; rotation_trial::merge_pages=0;
 --- a/src/pq_flash_index.cpp
 +++ b/src/pq_flash_index.cpp
-@@ -1406,6 +1406,7 @@
+@@ -1446,6 +1446,7 @@
      const bool count_recovery_reads = stats && linux_reader && linux_reader->recovery_enabled();
      uint64_t previous_replica_reads = count_recovery_reads ? linux_reader->thread_replica_reads() : 0;
      PathSeedCache::Query path_query;
@@ -23,74 +23,76 @@
      const int path_worker=_path_cache ? omp_get_thread_num() : 0;
      auto admit_node = [this](uint32_t id, const char* record) {
          auto pages = _nodes->admit(id, record);
-@@ -1508,6 +1509,7 @@
+@@ -1572,6 +1573,8 @@
      {
          Neighbor candidate;
          const char *record = nullptr;
 +        uint64_t parent_dedup_own = UINT64_MAX;
++        node_diag::Source source = node_diag::base;
          bool resident = false;
          bool prepared = false;
          float distance = 0;
-@@ -1603,6 +1605,11 @@
-             node_lookup.stop();
-             if (node_hit)
+@@ -1612,6 +1615,11 @@
+         node_lookup.stop();
+         if (node_hit)
+         {
++            if(classify){
++                const auto shadow=_path_cache->lookup(id,candidate.nc_parent,path_worker,nullptr,true);
++                entry.source = shadow.credited<0 ? node_diag::n_other :
++                  (shadow.credited==0 ? node_diag::n_leaf : node_diag::n_internal);
++            }
+             entry.resident = true;
+             entry.record = copies[i].data();
+             if (stats)
+@@ -1622,6 +1630,7 @@
+         if (it != _nhood_cache.end())
+         {
+             entry.resident = true;
++            if(classify)entry.source = node_diag::n_static;
+             entry.static_coords = _coord_cache.at(id);
+             entry.static_neighbors = it->second;
+             if (stats)
+@@ -1634,8 +1643,11 @@
+             if (stats)
+                 ++stats->n_neighborcache_dcache_demand_probes;
+             auto loc = _path_cache->lookup(id, candidate.nc_parent, path_worker, &parent_memo);
++            if(loc.owner==id && loc.p && (loc.lease || loc.credited>=0))
++                entry.parent_dedup_own=loc.p->pos;
+             if (loc.image.bytes)
              {
-+                if(classify){
-+                    const auto shadow=_path_cache->lookup(id,candidate.nc_parent,path_worker,nullptr,true);
-+                    path_query.sources.push_back(shadow.credited<0 ? node_diag::n_other :
-+                      (shadow.credited==0 ? node_diag::n_leaf : node_diag::n_internal));
-+                }
-                 beam.back().resident = true;
-                 beam.back().record = copies[i].data();
++                if(classify)entry.source = loc.credited<0 ? node_diag::pf_other : (loc.credited==0 ? node_diag::pf_leaf : node_diag::pf_internal);
+                 entry.resident = true;
+                 entry.record = _path_cache->record(loc);
                  if (stats)
-@@ -1613,6 +1620,7 @@
-             if (it != _nhood_cache.end())
-             {
-                 beam.back().resident = true;
-+                if(classify)path_query.sources.push_back(node_diag::n_static);
-                 beam.back().static_coords = _coord_cache.at(id);
-                 beam.back().static_neighbors = it->second;
-                 if (stats)
-@@ -1625,8 +1633,11 @@
-                 if (stats)
-                     ++stats->n_neighborcache_dcache_demand_probes;
-                 auto loc = _path_cache->lookup(id, candidate.nc_parent, path_worker, &parent_memo);
-+                if(loc.owner==id && loc.p && (loc.lease || loc.credited>=0))
-+                    beam.back().parent_dedup_own=loc.p->pos;
-                 if (loc.image.bytes)
-                 {
-+                    if(classify)path_query.sources.push_back(loc.credited<0 ? node_diag::pf_other : (loc.credited==0 ? node_diag::pf_leaf : node_diag::pf_internal));
-                     pins.push_back(loc);
-                     beam.back().resident = true;
-                     beam.back().record = _path_cache->record(loc);
-@@ -1642,6 +1653,7 @@
-                         ++stats->n_neighborcache_dcache_seed_hits;
-                         demand_pages.insert(loc.p->pos);
-                     }
-+                    if(classify)path_query.sources.push_back(loc.lease->role==0 ? node_diag::d_leaf : node_diag::d_internal);
-                     disk.push_back({id, loc});
-                     disk_slots.push_back(i);
-                     if (stats && _record_hop_frontier)
-@@ -1649,6 +1661,7 @@
-                     continue;
+@@ -1650,12 +1662,16 @@
+                     ++stats->n_neighborcache_dcache_seed_hits;
+                     demand_pages.insert(loc.p->pos);
                  }
++                if (classify && loc.lease)
++                    entry.source = loc.lease->role == 0 ? node_diag::d_leaf : node_diag::d_internal;
+                 return loc;
              }
-+            if(classify)path_query.sources.push_back(node_diag::base);
-             auto sector = get_node_sector(id);
-             char *buffer = sector_scratch + base_reads.size() * num_sectors_per_node * defaults::SECTOR_LEN;
-             base_reads.emplace_back(sector * defaults::SECTOR_LEN, num_sectors_per_node * defaults::SECTOR_LEN, buffer);
-@@ -1733,6 +1746,7 @@
-             {
-                 residual::Scope capture(residual::PathRecord);
-                 path_query.add(id, parent, coords, _disk_bytes_per_point, neighbors, count, _max_node_len);
-+                path_query.records.back().own_page=entry.parent_dedup_own;
-             }
-             if (next_base < base_slots.size() && base_slots[next_base] == i)
-             {
-@@ -1781,6 +1795,15 @@
+         }
+         return {};
+     };
+     auto expand_node = [&](const ExpandedNode &entry, size_t i, bool base_read) {
++        if (classify)
++            path_query.sources.push_back(entry.source);
+         uint32_t id = entry.candidate.id, parent = entry.candidate.nc_parent;
+         const char *coords = coordinates(entry);
+         auto [count, ids] = neighborhood(entry);
+@@ -1666,6 +1682,7 @@
+         {
+             residual::Scope capture(residual::PathRecord);
+             path_query.add(id, parent, coords, _disk_bytes_per_point, neighbors, count, _max_node_len);
++            path_query.records.back().own_page=entry.parent_dedup_own;
+         }
+         if (base_read)
+         {
+@@ -1896,6 +1913,15 @@
+     if (_path_cache)
+     {
          residual::Scope commit_time(residual::Commit);
-         pins.clear();
-         disk.clear();
 +        if(classify){
 +            auto& q=path_query; if(q.sources.size()!=q.records.size())throw std::logic_error("audit sources");
 +            std::vector<unsigned char> parent(q.records.size());
@@ -323,39 +325,46 @@
 @@ -883,0 +1012,2 @@
 +        if(probe)return {};
 +        if(disk.lease){role_lru->hit(disk.lease,false);disk.image.source=disk.lease;}
-@@ -890,3 +1020,3 @@
+@@ -890,3 +1020,5 @@
 -        loc.image={std::make_shared<Bytes>(),unsigned(loc.p->count),worker};
 -        fd=page_file(loc.p->pos);
 -        offset=page_offset(loc.p->pos);
++        if (loc.lease)
++            role_lru->observe(loc.lease, 0);
 +        loc.image={std::make_shared<Bytes>(),unsigned(loc.p->count),worker,loc.image.source};
 +        fd=page_file(physical.storage_slot(loc.p->pos));
 +        offset=page_offset(physical.storage_slot(loc.p->pos));
-@@ -920 +1050 @@
+@@ -904,0 +1037,4 @@
++        // The completed image is independent of the physical D-cache slot.
++        loc.lease.reset();
++        if (role_lru)
++            role_lru->io_released();
+@@ -925 +1061 @@
 -                    job.image={std::make_shared<Bytes>(),unsigned(p->count),worker};
 +                    job.image={std::make_shared<Bytes>(),unsigned(p->count),worker,loc.image.source};
-@@ -921,0 +1052 @@
+@@ -926,0 +1063 @@
 +                    if(loc.lease)role_lru->observe(loc.lease,0);
-@@ -928 +1059 @@
+@@ -933 +1070 @@
 -            combined.emplace_back(page_file(op.p->pos), page_offset(op.p->pos), block, op.image.bytes->data);
 +            combined.emplace_back(page_file(physical.storage_slot(op.p->pos)), page_offset(physical.storage_slot(op.p->pos)), block, op.image.bytes->data);
-@@ -962,0 +1094,4 @@
+@@ -967,0 +1105,4 @@
 +        // Each request now owns an independent memory image. Drop every disk
 +        // pin before the caller admits nodes and can trigger another D write.
 +        for(auto& r:req)r.location.lease.reset();
 +        if(role_lru)role_lru->io_released();
-@@ -975 +1110 @@
+@@ -980 +1121 @@
 -    bool missing_member(const Seed& seed,uint32_t node)const{
 +    bool missing_member(const Seed& seed,uint32_t node){
-@@ -979 +1114,4 @@
+@@ -984 +1125,4 @@
 -            if(slot!=UINT32_MAX)return false;
 +            if(slot==UINT32_MAX)continue;
 +            if(!role_lru || !ref.sealed())return false;
 +            auto* p=&physical.at(ref.position());
 +            if(pin_page(p->pos) || cache(p->owner(),0).contains_prefix(key(p),slot+1))return false;
-@@ -983 +1121 @@
+@@ -988 +1132 @@
 -    void append(Query& q,uint32_t seed,const Group& group,Seed& s,int worker,uint16_t packing_group,
 +    void append(Query& q,uint32_t seed,const Group& group,Seed& s,int worker,uint64_t origin_query,bool internal,
-@@ -988,3 +1126,11 @@
+@@ -993,3 +1137,11 @@
 -        for(auto r:group)
 -            if(missing_member(s,r->node))
 -                missing.push_back(r);
@@ -370,12 +379,12 @@
 +            }
 +            missing.push_back(r);
 +        }
-@@ -998 +1144 @@
+@@ -1003 +1155 @@
 -                fresh->owner=seed;fresh->index=uint32_t(s.length);fresh->packing_group=packing_group;
 +                fresh->owner=seed;fresh->index=uint32_t(s.length);fresh->origin_query=origin_query;
-@@ -1001,0 +1148 @@
+@@ -1006,0 +1159 @@
 +            if(internal)p->internal=true;
-@@ -1010,3 +1157,4 @@
+@@ -1015,3 +1168,4 @@
 -                    auto node=missing[i++]->node;
 -                    if(std::find(p->ids.begin(),p->ids.begin()+n,node)==p->ids.begin()+n)
 -                        p->ids[n++]=node;
@@ -383,15 +392,15 @@
 +                    if(std::find(p->ids.begin(),p->ids.begin()+n,child->node)==p->ids.begin()+n){
 +                        p->ids[n++]=child->node;
 +                    }
-@@ -1041 +1189 @@
+@@ -1046 +1200 @@
 -        const uint16_t packing_group=next_query_group.fetch_add(1,std::memory_order_relaxed)%packing_groups;
 +        const uint64_t origin_query=next_query_group.fetch_add(1,std::memory_order_relaxed);
-@@ -1045 +1193 @@
+@@ -1050 +1204 @@
 -        for(auto& r:q.records) if(groups.count(r.node)) order.push_back(r.node);
 +        for(auto& r:q.records) if(groups.count(r.node))order.push_back(r.node);
-@@ -1046,0 +1195 @@
+@@ -1051,0 +1206 @@
 +        size_t internal_seeds=0;
-@@ -1048,0 +1198,7 @@
+@@ -1053,0 +1209,7 @@
 +            const auto& children=groups.at(id);
 +            // Classify the whole seed from all children expanded in this query,
 +            // including children already cached. Only missing records are appended.
@@ -399,10 +408,10 @@
 +                return groups.count(child->node)!=0;
 +            });
 +            internal_seeds+=internal;
-@@ -1053 +1209 @@
+@@ -1058 +1220 @@
 -                append(q,id,groups.at(id),*seed,worker,packing_group,pieces);
 +                append(q,id,children,*seed,worker,origin_query,internal,pieces);
-@@ -1056,0 +1213 @@
+@@ -1061,0 +1224 @@
 +        if(role_lru)role_lru->query_finished(order.size()-internal_seeds,internal_seeds);
 --- a/include/seed_page_packer.h
 +++ b/include/seed_page_packer.h

@@ -367,6 +367,11 @@ void LinuxAlignedFileReader::deregister_all_threads()
     //  lk.unlock();
 }
 
+void LinuxAlignedFileReader::prepare_graph_read(iocb &cb, const AlignedRead &read) const
+{
+    prepare_page_read(&cb, file_desc, read, file_desc, odd_fd);
+}
+
 void LinuxAlignedFileReader::open(const std::string &fname)
 {
     int flags = O_DIRECT | O_RDONLY | O_LARGEFILE;

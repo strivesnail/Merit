@@ -27,14 +27,14 @@ with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(repo / path, target, follow_symlinks=False)
     with (package / "diskann.patch").open("rb") as patch:
-        subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "-p1"], cwd=source, stdin=patch, check=True)
+        subprocess.run(["patch", "--batch", "--no-backup-if-mismatch", "--forward", "--fuzz=0", "-p1"], cwd=source, stdin=patch, check=True)
     for header in (package / "include").glob("*.h"):
         shutil.copy2(header, source / "include" / header.name)
     shutil.copy2(package / "linux_read_recovery.h", source / "src")
     if args.dynamic_quota:
         variant = package / "dynamic_quota"
         with (variant / "diskann.patch").open("rb") as patch:
-            subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "-p1"], cwd=source, stdin=patch, check=True)
+            subprocess.run(["patch", "--batch", "--no-backup-if-mismatch", "--forward", "--fuzz=0", "-p1"], cwd=source, stdin=patch, check=True)
         for header in (variant / "include").glob("*.h"):
             shutil.copy2(header, source / "include" / header.name)
     source.rename(destination)

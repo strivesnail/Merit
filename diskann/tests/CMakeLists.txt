@@ -39,3 +39,8 @@ target_link_libraries(${PROJECT_NAME}_unit_tests ${PROJECT_NAME} ${DISKANN_TOOLS
 
 add_test(NAME ${PROJECT_NAME}_unit_tests COMMAND ${PROJECT_NAME}_unit_tests)
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(check_pipe_search check_pipe_search.cpp)
+    target_compile_options(check_pipe_search PRIVATE -UNDEBUG)
+    add_test(NAME check_pipe_search COMMAND check_pipe_search)
+endif()

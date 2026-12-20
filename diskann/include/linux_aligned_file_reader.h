@@ -19,6 +19,7 @@ class LinuxAlignedFileReader : public AlignedFileReader
     {
         return static_cast<int>(file_desc);
     }
+    void prepare_graph_read(iocb &cb, const AlignedRead &read) const;
     LinuxAlignedFileReader();
     ~LinuxAlignedFileReader();
 

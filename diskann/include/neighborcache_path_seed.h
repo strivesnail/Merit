@@ -355,6 +355,11 @@ public:
     void publish_external(const Location& loc,int worker) {
         cache(loc.p->owner,worker).put(loc.p,loc.image);
     }
+    const char *finish_external(Location &loc) {
+        if (loc.slot >= loc.image.count)
+            throw std::logic_error("slot outside completed page");
+        return record(loc);
+    }
     uint64_t page_count() const { return allocated.load(); }
     uint64_t write_count() const { return writes.load(); }
     unsigned fetch(std::vector<Request>& req,int worker,io_context_t ctx, AlignedFileReader& reader, std::vector<FdAlignedRead>& combined,
