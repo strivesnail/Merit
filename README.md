@@ -1,12 +1,21 @@
 # MERIT + Nav + PipeANN
 
-MERIT starts DiskANN search from a small tagged graph in RAM, caches expanded
-nodes and groups related records into 4 KiB SSD pages. With navigation and
-the path cache enabled, Linux searches use the PipeANN-style rolling AIO
-scheduler by default. Each query thread submits reads, expands up to two
-ready candidates in distance order and refills the available slots. It can
-continue after one completion. The beam width bounds the number of active
-candidates, including those already in memory.
+MERIT starts DiskANN search from a tagged graph in RAM and groups related
+nodes into 4 KiB SSD pages. The SPACEV100M profile combines two ways of using
+prefetched nodes with pipelined graph reads and exact reranking.
+
+* Before refilling graph reads, check up to three unexpanded candidates
+  behind the head. A prefetched candidate can expand first when its squared
+  PQ distance is at most 1.05 times the head's. The head stays eligible.
+* When the candidate list is full, use already resident adjacency lists of
+  rejected children to score unseen neighbors one hop further. This step
+  uses PQ codes in memory. Candidates that qualify can trigger later reads.
+
+The profile uses 15 slots per page, packed 27-bit neighbor IDs and a delta
+log for cache updates. Available vector space goes to internal nodes first.
+Each query keeps up to seven graph reads and two speculative vector reads in
+flight. Exact reranking uses the best 34 expanded candidates by PQ score.
+GCC builds prefetch 40-byte PQ codes and score four candidates at a time.
 
 ## Build the bounded cache on Linux
 
@@ -17,48 +26,41 @@ Choose a new source directory for each preparation.
 
 ```sh
 python3 experiments/neighborcache_alignment/eviction_seed_packing/prepare.py \
-    --dynamic-quota build/merit-source
+    --fusion build/merit-source
 cmake -S build/merit-source -B build/merit -DCMAKE_BUILD_TYPE=Release
 cmake --build build/merit -j --target search_disk_index
 ```
 
 ## Search
 
-Set the input prefixes and use a fresh writable output prefix. This example
-uses 100-dimensional int8 SPACEV vectors and the cache budgets of the
-500K × 10 experiment. Match the data type and metric to your own index.
+Use Linux AIO with 4 KiB sectors, a full-vector disk index, a navigation
+graph and fresh output paths. The profile targets 100-dimensional int8 L2
+data, at most 64 neighbors per node and at most 2^27 nodes.
+The path cache requires aligned coordinate records of at most 100 bytes.
+The prepared fusion build requires the pipeline and a bounded cache. Use
+the earlier `--dynamic-quota` build for synchronous beams, filtering or the
+previous cache layout.
+
+Set `INDEX`, `NAV`, `QUERIES` and `OUTPUT` to the input index prefix, tagged
+memory graph prefix, query file and a new output prefix. Use a separate
+working directory for counters or run the following from a clean checkout.
+For a pre-striped dual-SSD layout, also set the [graph and D-cache paths](diskann/README-path-seed.md).
+Follow the [experiment instructions](AGENTS.md) before timing SSD runs.
 
 ```sh
-export NEIGHBORCACHE_NCACHE_CAP_NODES=382654
-export NEIGHBORCACHE_SHARED_PAGE_CACHE_PAGES=3200
-export NEIGHBORCACHE_DCACHE_WRITER_THREADS=4
-export NEIGHBORCACHE_ROLE_DCACHE_PAGES=1818182
-export MERIT_TRY_PARENT_DEDUP=1
-
+. experiments/neighborcache_alignment/eviction_seed_packing/fusion/spacev.env
 build/merit/apps/search_disk_index \
     --data_type int8 --dist_fn l2 --index_path_prefix "$INDEX" \
-    --mem_index_path "$NAV" --mem_L 8 --query_file "$QUERIES" \
-    --gt_file null --recall_at 10 --search_list 32 --beamwidth 8 \
-    --num_threads 10 --num_nodes_to_cache 0 --enable_query_sector_cache \
-    --result_path "$OUTPUT"
+    --mem_index_path "$NAV" --mem_L 32 --query_file "$QUERIES" \
+    --gt_file null --recall_at 10 --search_list 32 --beamwidth 7 \
+    --num_threads 10 --num_nodes_to_cache 0 --neighborcache_memory_gb 0 \
+    --enable_query_sector_cache --result_path "$OUTPUT"
 ```
 
-Use a separate working directory for each run's counters. For a pre-striped
-dual-SSD layout, set the [graph and D-cache paths](diskann/README-path-seed.md)
-and `MERIT_ROTATE_MODE=3` for the measured writer schedule. Follow the
-[experiment instructions](AGENTS.md) before timing SSD runs.
-
-The scheduler shares in-flight reads for candidates on the same D-cache page.
-Completion order can change which parent discovers a node and which groups
-enter the cache. Measure recall and page writes alongside throughput.
-`n_hops` counts submission batches in pipeline mode and `io_us` covers AIO
-submission and polling. Set `MERIT_PIPEANN=0` to compare synchronous beams
-with the same navigation graph.
-
-Search falls back to synchronous beams without a navigation graph or path
-cache, or when using filters, static cached neighborhoods, finite I/O limits,
-frontier tracing, hotness profiling, replica recovery or multi-sector records.
-The pipeline requires Linux AIO and 4 KiB sectors.
+The [SPACEV profile](experiments/neighborcache_alignment/eviction_seed_packing/fusion/spacev.env)
+enables both strategies. After sourcing it, set `MERIT_NEAR_PREFETCH=0` or
+`MERIT_PQ_LOOKAHEAD=0` to disable either one independently. The binary alone
+leaves both off. Completion order and the cache contents can affect recall.
 
 ## Navigation graph
 
@@ -83,8 +85,16 @@ cp sample_ids.bin nav.tags
 ## Other builds and tests
 
 The direct `diskann` build uses the [original path cache](diskann/README-path-seed.md)
-and shares the same scheduler. The bounded configuration above also needs
-the quota and eviction code assembled by `prepare.py`.
+and the original rolling scheduler. The fusion build above also uses the
+quota and eviction code assembled by `prepare.py`. Run its in-memory checks
+after preparing the source tree.
+
+```sh
+c++ -std=c++17 -O2 -fopenmp -Ibuild/merit-source/include \
+    experiments/neighborcache_alignment/eviction_seed_packing/fusion/check_fusion.cpp \
+    -latomic -o build/check_fusion
+build/check_fusion
+```
 
 ```sh
 cmake -S diskann -B build/native -DCMAKE_BUILD_TYPE=Release -DUNIT_TEST=ON

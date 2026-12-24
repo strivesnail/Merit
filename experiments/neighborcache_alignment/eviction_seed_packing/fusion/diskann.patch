@@ -1,0 +1,905 @@
+--- a/src/pq_flash_index.cpp
++++ b/src/pq_flash_index.cpp
+@@ -38,0 +39,4 @@
++#include "fusion.h"
++#if defined(__GNUC__) && !defined(__clang__)
++#include "fused_pq.h"
++#endif
+@@ -1467,0 +1472,6 @@
++#if defined(__GNUC__) && !defined(__clang__)
++        if (this->_n_chunks == 40 && this->_path_cache) {
++            fusion::score40<4>(ids, n_ids, this->data, pq_dists, pq_coord_scratch, dists_out);
++            return;
++        }
++#endif
+@@ -1577,0 +1588 @@
++        bool from_d = false;
+@@ -1586 +1597 @@
+-        copies.resize(beam_width, std::vector<char>(_max_node_len));
++        copies.resize(beam_width+pipeline::extra(beam_width), std::vector<char>(_max_node_len));
+@@ -1591,0 +1603 @@
++    uint32_t decoded[65];
+@@ -1594 +1606,2 @@
+-        auto list = offset_to_node_nhood(const_cast<char *>(entry.record));
++        auto list = entry.from_d ? rank_page::list(const_cast<char *>(entry.record),decoded)
++                                 : offset_to_node_nhood(const_cast<char *>(entry.record));
+@@ -1605,0 +1619,5 @@
++    static const bool enable_near=fusion::option("MERIT_NEAR_PREFETCH","replace");
++    static const bool enable_hop=fusion::option("MERIT_PQ_LOOKAHEAD","all");
++    bool extra_hop=false;
++    std::vector<PathSeedCache::Location> images;
++    std::vector<uint32_t> handled, via;
+@@ -1606,0 +1625 @@
++        if(extra_hop) handled.push_back(entry.candidate.id);
+@@ -1645,0 +1665 @@
++            entry.from_d = loc.p || loc.image.bytes;
+@@ -1671,0 +1692,12 @@
++    // Keep only query-local copies. PipeANN reuses the input pages as soon as
++    // expand_node returns, so raw input pointers cannot survive until rerank.
++    struct RankItem { Neighbor candidate; bool from_d,embedded; size_t offset; };
++    static const bool reread_all=[](){
++        auto* option=std::getenv("MERIT_REREAD_ALL");
++        if(!option || !std::strcmp(option,"0")) return false;
++        if(!std::strcmp(option,"1")) return true;
++        throw std::invalid_argument("MERIT_REREAD_ALL must be 0 or 1");
++    }();
++    size_t d_expanded = 0;
++    std::vector<char> saved;
++    std::vector<RankItem> ranking;
+@@ -1684 +1716,2 @@
+-            path_query.add(id, parent, coords, _disk_bytes_per_point, neighbors, count, _max_node_len);
++            const bool restart=extra_hop && std::find(via.begin(),via.end(),id)!=via.end();
++            path_query.add(id, parent, coords, 0, neighbors, count, rank_page::width, restart);
+@@ -1696 +1729,10 @@
+-        full_retset.emplace_back(id, entry.prepared ? entry.distance : exact_distance(coords));
++        if (_path_cache) {
++            d_expanded += entry.from_d;
++            const bool embedded=entry.from_d && rank_page::has(coords);
++            if(embedded)coords=rank_page::coords(coords);
++            ranking.push_back({entry.candidate, entry.from_d, embedded, saved.size()});
++            if (!reread_all && (!entry.from_d || embedded))
++                saved.insert(saved.end(),coords,coords+_disk_bytes_per_point);
++        } else {
++            full_retset.emplace_back(id, entry.prepared ? entry.distance : exact_distance(coords));
++        }
+@@ -1722,0 +1765,43 @@
++        if (extra_hop && size && retset.size() == l_search)
++        {
++            // Select all bridges before scratch reuse. Later PQ insertions
++            // must not change which children failed this ordinary expansion.
++            const float cutoff = retset[retset.size()-1].distance;
++            _path_cache->prefetched_children(id, path_worker, images, &parent_memo);
++            size_t selected = 0;
++            for (auto &loc : images)
++            {
++                const auto child = loc.p->ids[loc.slot];
++                if (!fusion::rejected(child, neighbors, distances, size, cutoff, handled) ||
++                    _dummy_pts.count(child)) continue;
++                handled.push_back(child);
++                if (&loc != &images[selected]) images[selected] = std::move(loc);
++                ++selected;
++            }
++            for (size_t k=0; k<selected; ++k)
++            {
++                const auto &loc = images[k];
++                const auto bridge = loc.p->ids[loc.slot];
++                const auto raw = _path_cache->record(loc);
++                uint32_t scratch[65];
++                const auto list = rank_page::list(const_cast<char *>(raw),scratch);
++                if (*list > _max_degree || *list > unseen_neighbors.size())
++                    throw std::runtime_error("Invalid lookahead neighborhood");
++                size_t n = fusion::collect(list+1, *list, unseen_neighbors.data(), visited);
++                if (!n) continue;
++                compute_dists(unseen_neighbors.data(), n, dist_scratch);
++                if (stats) stats->n_cmps += n;
++                for (size_t j=0; j<n; ++j)
++                {
++                    const auto x = unseen_neighbors[j];
++                    if (_dummy_pts.count(x)) continue;
++                    Neighbor candidate(x, dist_scratch[j]);
++                    if (retset[retset.size()-1] < candidate) continue;
++                    candidate.nc_parent = bridge;
++                    via.push_back(x);
++                    retset.insert(candidate);
++                    ++cmps;
++                }
++            }
++            images.clear();
++        }
+@@ -1735,0 +1821,2 @@
++    if (_path_cache && (!use_pipeline || _use_disk_index_pq || use_reorder_data))
++        throw std::invalid_argument("Final rerank experiment requires PipeANN and full base records");
+@@ -1737,0 +1825,12 @@
++        static const size_t rerank_limit=[](){
++            const char *v=std::getenv("MERIT_FINAL_PQ");
++            if (!v || !*v || std::strspn(v,"0123456789")!=std::strlen(v))
++                throw std::invalid_argument("Set MERIT_FINAL_PQ for this experimental build");
++            return size_t(std::stoul(v));
++        }();
++        if (rerank_limit<k_search || rerank_limit>64)
++            throw std::invalid_argument("Expected K <= rerank limit <= 64");
++        extra_hop=enable_hop && metric==diskann::Metric::L2;
++        const auto reserve_count = std::max<size_t>(64, l_search + beam_width * 3);
++        ranking.reserve(reserve_count);
++        if(!reread_all) saved.reserve(reserve_count * _disk_bytes_per_point);
+@@ -1749,2 +1847,0 @@
+-            if (!base_read && !entry.resident)
+-                admit_node(entry.candidate.id, entry.record);
+@@ -1753,2 +1850,222 @@
+-        pipeline::search<ExpandedNode>(ctx, beam_width, *_path_cache, path_worker, retset, lookup, graph_read, expand,
+-                                       stats);
++        // The high end of the existing scratch slab belongs to speculative reads.
++        // The low end serves graph reads, then any sectors still missing at rerank.
++        constexpr unsigned max_early = 32;
++        constexpr unsigned early_start = defaults::MAX_N_SECTOR_READS - max_early;
++        static_assert(early_start >= 64);
++        static const unsigned limit = [] {
++            const char *v = std::getenv("MERIT_INTERLEAVE");
++            if (!v || !std::strcmp(v, "0")) return 0u;
++            if (!std::strcmp(v,"1")) return 1u;
++            if (!std::strcmp(v,"2")) return 2u;
++            throw std::invalid_argument("MERIT_INTERLEAVE must be 0, 1 or 2");
++        }();
++        const auto depth = (!reread_all && beam_width <= early_start) ? limit : 0u;
++        std::array<iocb,max_early> early_requests;
++        std::array<uint64_t,max_early> early_sectors;
++        std::array<Neighbor,max_early> backlog;
++        unsigned waiting=0, early=0, flying=0, peak=0;
++        size_t examined=0;
++        auto in_pool = [&](const Neighbor &n){
++            const auto k=std::min<size_t>(rerank_limit, retset.size());
++            return k && !(retset[k-1] < n);
++        };
++        auto add_reads = [&](std::vector<iocb*> &ios) {
++            if (!depth || early==max_early) return;
++            for (;examined<ranking.size();++examined) {
++                const auto &item=ranking[examined];
++                if(item.from_d && !item.embedded && waiting<max_early && in_pool(item.candidate))
++                    backlog[waiting++]=item.candidate;
++            }
++            while(waiting && flying<depth && early<max_early) {
++                auto best=std::min_element(backlog.begin(),backlog.begin()+waiting);
++                const auto cand=*best;
++                *best=backlog[--waiting];
++                if(!in_pool(cand)) continue;
++                const auto sector=get_node_sector(cand.id);
++                if(std::find(early_sectors.begin(),early_sectors.begin()+early,sector)!=early_sectors.begin()+early)
++                    continue;
++                early_sectors[early]=sector;
++                auto &cb=early_requests[early];
++                linux_reader->prepare_graph_read(cb,{sector*defaults::SECTOR_LEN,defaults::SECTOR_LEN,
++                    sector_scratch+(early_start+early)*defaults::SECTOR_LEN});
++                cb.data=nullptr;
++                ios.push_back(&cb);
++                query_scratch->read_sectors.insert(sector);
++                if(stats && _query_sector_cache_enabled)query_scratch->disk_read_sector_order.push_back(sector);
++                ++early;
++                peak=std::max(peak,++flying);
++            }
++        };
++        auto complete_vector=[&](){
++            if(!flying)throw std::logic_error("vector completion underflow");
++            --flying;
++        };
++        // Declare buffers before the queue so exception unwinding drains I/O first.
++        std::array<iocb,64> requests;
++        auto promote=[&]() {
++            if(!enable_near || metric!=diskann::Metric::L2)return;
++            const auto head=retset[retset.first_unexpanded_index()];
++            fusion::try_near(retset,head.distance,[&](size_t i){
++                const auto b=retset[i];
++                auto hit=_path_cache->prefetched_child(b.id,b.nc_parent,path_worker,&parent_memo);
++                if(!hit.image.bytes || _nodes->contains(b.id) || _nodes->contains(head.id) ||
++                   _path_cache->prefetched_child(head.id,head.nc_parent,path_worker,&parent_memo).image.bytes)return false;
++                retset.mark_expanded(b.id);
++                if(extra_hop) handled.push_back(b.id);
++                ExpandedNode entry{};
++                entry.candidate=b;
++                entry.from_d=true;
++                entry.resident=true;
++                entry.record=_path_cache->record(hit);
++                if(classify){
++                    auto source=hit.image.source.lock();
++                    entry.source=!source ? node_diag::pf_other :
++                        (source->role==0 ? node_diag::pf_leaf : node_diag::pf_internal);
++                }
++                _path_cache->use_prefetched_child(b.id,hit,path_worker);
++                if(stats){
++                    ++stats->n_beam_lookups;
++                    ++stats->n_neighborcache_dcache_demand_probes;
++                    ++stats->n_neighborcache_prefetch_hits;
++                }
++                if(_count_visited_nodes)
++                    reinterpret_cast<std::atomic<uint32_t> &>(_node_visit_counter[b.id].second).fetch_add(1);
++                expand(entry,false);
++                return true;
++            });
++        };
++        pipeline::FlowStats flow;
++        auto queue=pipeline::search<ExpandedNode>(ctx, beam_width, *_path_cache, path_worker, retset, lookup,
++                                                  graph_read, expand, stats, add_reads, complete_vector, flow, promote);
++        if(queue.outstanding()!=flying)throw std::logic_error("graph reads left at rerank");
++        const unsigned pending_at_end=flying;
++        unsigned used=0,poll_us=0;
++        uint32_t marked=0;
++        if(stats)stats->n_ios+=early;
++        if(!full_retset.empty()) throw std::logic_error("early scoring before rerank");
++        Timer rerank_timer;
++        const size_t top = std::min(ranking.size(),rerank_limit);
++        const auto& config=rank_page::config();
++        const bool rank_order=config.policy==rank_page::Policy::Combo || config.policy==rank_page::Policy::PQ;
++        auto by_pq=[](const RankItem& a,const RankItem& b){return a.candidate<b.candidate;};
++        if(rank_order)std::sort(ranking.begin(),ranking.end(),by_pq);
++        else if(top<ranking.size())std::nth_element(ranking.begin(),ranking.begin()+top,ranking.end(),by_pq);
++        static_assert(defaults::MAX_N_SECTOR_READS>=64);
++        std::array<uint64_t,64> sectors;
++        std::array<uint32_t,64> ids, slots;
++        std::array<bool,64> from_d;
++        std::array<iocb*,64> batch;
++        unsigned pages=0,missing=0,top_d=0,embedded=0;
++        auto remember=[&](unsigned id,const char* coords){
++            auto& rec=path_query.records[path_query.index.at(id)];
++            if(!rec.data.empty())rank_page::attach(rec.data.data(),coords,_disk_bytes_per_point);
++        };
++        for(size_t i=0;i<top;i++){
++            top_d+=ranking[i].from_d;
++            embedded+=ranking[i].embedded;
++            if(!reread_all && (!ranking[i].from_d || ranking[i].embedded))continue;
++            const auto id=ranking[i].candidate.id;
++            const auto sector=get_node_sector(id);
++            auto hit=std::find(early_sectors.begin(),early_sectors.begin()+early,sector)-early_sectors.begin();
++            if(hit<early){
++                auto bit=uint32_t(1)<<hit;
++                used+=!(marked&bit);
++                marked|=bit;
++                ids[missing]=id;
++                from_d[missing]=ranking[i].from_d;
++                slots[missing++]=early_start+hit;
++                continue;
++            }
++            auto j=std::find(sectors.begin(),sectors.begin()+pages,sector)-sectors.begin();
++            if(j==pages){
++                sectors[pages]=sector;
++                linux_reader->prepare_graph_read(requests[pages],
++                    {sector*defaults::SECTOR_LEN,defaults::SECTOR_LEN,sector_scratch+pages*defaults::SECTOR_LEN});
++                batch[pages]=&requests[pages];
++                ++pages;
++                query_scratch->read_sectors.insert(sector);
++                if(stats && _query_sector_cache_enabled)
++                    query_scratch->disk_read_sector_order.push_back(sector);
++            }
++            ids[missing]=id;
++            from_d[missing]=ranking[i].from_d;
++            slots[missing++]=j;
++        }
++        auto score_saved=[&](){
++            if(reread_all) return;
++            for(size_t i=0;i<top;++i){
++                const auto& item=ranking[i];
++                if(item.from_d && !item.embedded) continue;
++                remember(item.candidate.id,saved.data()+item.offset);
++                full_retset.emplace_back(item.candidate.id,exact_distance(saved.data()+item.offset));
++            }
++        };
++        if(missing || flying){
++            Timer io_wait;
++            if(pages)queue.submit(batch.data(),pages);
++            score_saved();
++            if(queue.outstanding()){
++                Timer wait_only;
++                while(queue.outstanding())queue.poll(true,[](void*){});
++                poll_us=wait_only.elapsed();
++            }
++            if(stats){
++                stats->io_us+=io_wait.elapsed();
++                stats->n_disk_reads+=pages;
++                stats->n_4k+=pages;
++                stats->n_ios+=pages;
++                stats->n_hops+=pages>0;
++            }
++            for(unsigned i=0;i<missing;++i){
++                auto* buf=sector_scratch+slots[i]*defaults::SECTOR_LEN;
++                auto* rec=offset_to_node(buf,ids[i]);
++                remember(ids[i],rec);
++                full_retset.emplace_back(ids[i],exact_distance(rec));
++                if(from_d[i]) admit_node(ids[i],rec);
++            }
++        }
++        else score_saved();
++        if(missing!=(reread_all?top:top_d-embedded)) throw std::logic_error("rerank source count mismatch");
++        if(full_retset.size()!=top || full_retset.size()<k_search)
++            throw std::runtime_error("Not enough exact candidates for K");
++        // Only use already available vectors. No extra reads for page creation.
++        if(config.policy==rank_page::Policy::Combo){
++            std::sort(full_retset.begin(),full_retset.end());
++            for(size_t j=0;j<k_search;j++)path_query.records[path_query.index.at(full_retset[j].id)].top10=true;
++        }
++        for(unsigned j=0;j<ranking.size();j++){
++            const auto& item=ranking[j];
++            if(j>=top && (reread_all || (item.from_d && !item.embedded)))continue;
++            auto id=item.candidate.id;
++            auto ordinal=path_query.index.at(id);
++            auto& rec=path_query.records[ordinal];
++            if(rec.data.empty())continue;
++            auto* data=rec.data.data();
++            if(j>=top)rank_page::attach(data,saved.data()+item.offset,_disk_bytes_per_point);
++            if(!rank_page::has(data))throw std::logic_error("missing vector at selection");
++            auto score=config.score(id,!rec.internal,rec.depth,ordinal,j+1,rec.top10);
++            rank_page::put(data,(rank_page::header(data)&~0xff00u)|(score<<8));
++        }
++        if(node_diag::query_id<5000000){
++            auto& v=adj_diag::counters[node_diag::query_id/500000].at(path_worker);
++            ++v.queries;
++            v.from_d+=d_expanded; v.top_d+=top_d; v.inline_d+=embedded; v.exact+=full_retset.size();
++            v.missing+=missing;
++            v.blocked+=flow.blocked;
++            v.block_us+=flow.block_us;
++            v.refill_ready+=flow.refill_ready;
++            v.burst+=flow.burst;
++            v.stale+=flow.stale;
++            v.arrived+=flow.arrived;
++            v.final_depth+=flow.final_depth;
++            v.at_full+=flow.at_full;
++            v.steps+=flow.steps;
++            v.flying_sum+=flow.flying_sum;
++            v.excess+=flow.excess;
++            v.early+=early; v.used+=used; v.late+=pages; v.tail_queries+=(pages>0);
++            v.pending_at_end+=pending_at_end; v.poll_us+=poll_us; v.peak=std::max<uint64_t>(v.peak,peak);
++            v.pages+=pages+early;
++            v.batches+=(pages>0);
++            v.elapsed+=rerank_timer.elapsed();
++        }
++
+@@ -2255,0 +2573,2 @@
++    if(_disk_bytes_per_point>100 || _max_degree>64 || _num_points>(1u<<27) || !std::getenv("MERIT_HOT_VECTOR"))
++        throw std::invalid_argument("Inline rerank supports <=100 coordinate bytes, degree <=64 and 27-bit IDs");
+@@ -2257 +2576 @@
+-    auto pages=std::make_unique<PathSeedCache>(prefix+"_pathseed.data",_max_node_len,n?std::stoul(n):3200,
++    auto pages=std::make_unique<PathSeedCache>(prefix+"_pathseed.data",rank_page::width,n?std::stoul(n):3200,
+--- a/include/neighborcache_path_seed.h
++++ b/include/neighborcache_path_seed.h
+@@ -1,0 +2 @@
++#include "inline_rerank.h"
+@@ -30,0 +32,56 @@
++namespace adj_diag {
++struct alignas(64) Totals {
++    uint64_t blocked=0, block_us=0, refill_ready=0, burst=0, stale=0, arrived=0, final_depth=0, at_full=0, steps=0, flying_sum=0, excess=0;
++    uint64_t early=0, used=0, late=0, tail_queries=0, pending_at_end=0, poll_us=0, peak=0;
++    uint64_t inline_d=0, exact=0, top_d=0, queries=0, from_d=0, missing=0, pages=0, batches=0, elapsed=0;
++};
++inline std::array<std::array<Totals,64>,10> counters{};
++inline void report(){
++    for(unsigned w=0;w<counters.size();++w){
++        Totals t;
++        for(const auto& v:counters[w]){
++            t.inline_d+=v.inline_d; t.exact+=v.exact; t.top_d+=v.top_d; t.queries+=v.queries; t.from_d+=v.from_d; t.missing+=v.missing;
++            t.blocked+=v.blocked;
++            t.block_us+=v.block_us;
++            t.refill_ready+=v.refill_ready;
++            t.burst+=v.burst;
++            t.stale+=v.stale;
++            t.arrived+=v.arrived;
++            t.final_depth+=v.final_depth;
++            t.at_full+=v.at_full;
++            t.steps+=v.steps;
++            t.flying_sum+=v.flying_sum;
++            t.excess+=v.excess;
++            t.early+=v.early;
++            t.used+=v.used;
++            t.late+=v.late;
++            t.tail_queries+=v.tail_queries;
++            t.pending_at_end+=v.pending_at_end;
++            t.poll_us+=v.poll_us;
++            t.peak=std::max(t.peak,v.peak);
++            t.pages+=v.pages; t.batches+=v.batches; t.elapsed+=v.elapsed;
++        }
++        if(t.queries)std::cout<<"adj_rerank window="<<w+1<<" queries="<<t.queries<<" d="<<t.from_d
++            <<" missing="<<t.missing<<" pages="<<t.pages<<" batches="<<t.batches<<" us="<<t.elapsed<<" exact="<<t.exact<<" top_d="<<t.top_d<<" inline_d="<<t.inline_d
++            <<" early="<<t.early
++            <<" used="<<t.used
++            <<" late="<<t.late
++            <<" tail_queries="<<t.tail_queries
++            <<" pending_at_end="<<t.pending_at_end
++            <<" poll_us="<<t.poll_us
++            <<" blocked="<<t.blocked
++            <<" block_us="<<t.block_us
++            <<" refill_ready="<<t.refill_ready
++            <<" burst="<<t.burst
++            <<" stale="<<t.stale
++            <<" arrived="<<t.arrived
++            <<" final_depth="<<t.final_depth
++            <<" at_full="<<t.at_full
++            <<" steps="<<t.steps
++            <<" flying_sum="<<t.flying_sum
++            <<" excess="<<t.excess
++            <<" peak="<<t.peak
++            <<std::endl;
++    }
++}
++}
+@@ -84 +141 @@
+-        std::array<uint32_t,10> ids;
++        std::array<uint32_t,15> ids;
+@@ -134,0 +192 @@
++        bool merged=false;
+@@ -136,0 +195,2 @@
++        uint8_t priorities[rank_page::fragment_size]{};
++        uint16_t packed_mask=0; // Used only by the owner of a frozen fragment.
+@@ -138 +198 @@
+-        std::array<uint32_t,10> ids;
++        std::array<uint32_t,rank_page::fragment_size> ids;
+@@ -147 +207 @@
+-    // [disk page number | ten membership bits | 1]. Access under the seed lock.
++    // [page number | delta | retired | fifteen membership bits | 1]. Access under the seed lock.
+@@ -152 +212,5 @@
+-        Ref(uint64_t pos,unsigned mask):bits((pos<<11)|(uint64_t(mask)<<1)|1){}
++        Ref(uint64_t pos,unsigned mask,bool delta)
++            :bits((pos<<18)|(uint64_t(delta)<<17)|(uint64_t(mask)<<1)|1){}
++        bool delta() const {return sealed() && (bits&131072);}
++        bool retired() const {return sealed() && (bits&65536);}
++        void retire(){bits|=65536;}
+@@ -155,2 +219,2 @@
+-        uint64_t position() const {return bits>>11;}
+-        unsigned mask() const {return (bits>>1)&1023;}
++        uint64_t position() const {return bits>>18;}
++        unsigned mask() const {return (bits>>1)&32767;}
+@@ -205 +269 @@
+-    static_assert(sizeof(Seed)==16 && sizeof(Page)==48);
++    static_assert(sizeof(Seed)==16 && sizeof(Page)==72);
+@@ -324,0 +389,2 @@
++    bool delta_log=false;
++    std::atomic<uint64_t> delta_fragments{0},delta_pages{0},merged_fragments{0},retired_refs{0};
+@@ -333 +399 @@
+-    std::vector<SeedPagePacker<Fragment*,10>> packers;
++    std::vector<SeedPagePacker<Fragment*,15>> packers;
+@@ -337 +403 @@
+-    std::array<uint64_t,11> occupancy{};
++    std::array<uint64_t,16> occupancy{};
+@@ -441 +507,12 @@
+-        for(unsigned k=0;k<p->watched;++k) nodes->copy_watched(p->ids[k],output+width*k);
++        char full[block];
++        for(unsigned k=0;k<p->watched;++k) {
++            nodes->copy_watched(p->ids[k],full);
++            char* rec=output+width*k;
++            auto degree=rank_page::header(full+coordinate_bytes);
++            if(degree>64)throw std::logic_error("invalid N degree");
++            std::memcpy(rec,full+coordinate_bytes,(degree+1)*4);
++            if(p->priorities[k]){
++                rank_page::attach(rec,full,coordinate_bytes);
++                rank_page::put(rec,(rank_page::header(rec)&~0xff00u)|(unsigned(p->priorities[k])<<8));
++            }
++        }
+@@ -496,0 +574,7 @@
++        // Prepare the entire page, including all mappings, before publishing
++        // it. Source images remain pinned until the new page is published.
++        if(!delta_log || pieces.size()>slots)throw std::logic_error("invalid delta page");
++        const char* members[15]{};
++        char* footer=rank_page::metadata(bytes->data,count,pieces.size());
++        unsigned entry=0;
++        bool has_delta=false;
+@@ -504 +588,7 @@
+-                if(prior!=end)continue;
++                piece->packed_mask|=1u<<unsigned(prior-disk->ids.begin());
++                auto* incoming=piece->dirty.bytes->data+width*k;
++                if(prior!=end){
++                    auto& keep=members[prior-disk->ids.begin()];
++                    if(rank_page::priority(keep)<rank_page::priority(incoming))keep=incoming;
++                    continue;
++                }
+@@ -507 +597,9 @@
+-                std::memcpy(bytes->data+width*occupied++,piece->dirty.bytes->data+width*k,width);
++                members[occupied++]=incoming;
++            }
++            if(delta_log){
++                const bool delta=piece->ids[0]!=piece->owner;
++                const uint32_t mapping[2]={piece->owner, unsigned(piece->packed_mask) |
++                    (unsigned(delta)<<15) | (unsigned(piece->merged)<<16)};
++                std::memcpy(footer+count*4+entry*8,mapping,sizeof(mapping));
++                ++entry;
++                if(delta){++delta_fragments;has_delta=true;}
+@@ -509,0 +608 @@
++        std::memcpy(footer,disk->ids.data(),count*4);
+@@ -510,0 +610 @@
++        rank_page::seal(bytes->data,count,pieces.size(),members,coordinate_bytes);
+@@ -532,7 +632 @@
+-            unsigned mask=0;
+-            for(unsigned k=0;k<piece->count;++k){
+-                auto end=disk->ids.begin()+count;
+-                auto it=std::find(disk->ids.begin(),end,piece->ids[k]);
+-                if(it==end)throw std::logic_error("missing packed slot");
+-                mask|=1u<<(it-disk->ids.begin());
+-            }
++            const unsigned mask=piece->packed_mask;
+@@ -543 +637,13 @@
+-            ref=Ref(position,mask);
++            const bool delta=piece->ids[0]!=piece->owner;
++            if(piece->merged){
++                // The seed lock covers the entire index handoff. Existing
++                // readers keep their leases. Other owners of a shared page
++                // retain independent masks until normal quota eviction.
++                for(unsigned i=0;i<piece->index;++i){
++                    auto& old=seed->at(i);
++                    if(!old.sealed()) throw std::logic_error("merge crossed an unsealed fragment");
++                    if(!old.retired()){old.retire();++retired_refs;}
++                }
++                ++merged_fragments;
++            }
++            ref=Ref(position,mask,delta);
+@@ -545,0 +652 @@
++        if(has_delta)++delta_pages;
+@@ -552,0 +660 @@
++            if(ref.retired())continue;
+@@ -568 +676 @@
+-    void pack_fragment(Fragment* piece,SeedPagePacker<Fragment*,10>& packer,Seed* seed=nullptr,
++    void pack_fragment(Fragment* piece,SeedPagePacker<Fragment*,15>& packer,Seed* seed=nullptr,
+@@ -586 +694 @@
+-                if(batch.position>(UINT64_MAX>>11))throw std::length_error("page reference exhausted");
++                if(batch.position>(UINT64_MAX>>18))throw std::length_error("page reference exhausted");
+@@ -601 +709 @@
+-                    packer.push(piece,piece->count,detach);
++                    packer.push(piece,piece->count,detach,delta_log);
+@@ -605 +713 @@
+-                    packer.push(piece,piece->count,detach);
++                    packer.push(piece,piece->count,detach,delta_log);
+@@ -667,4 +775,6 @@
+-                            uint32_t degree=0;std::memcpy(&degree,original+coordinate_bytes,sizeof(degree));
+-                            const auto length=coordinate_bytes+sizeof(degree)+uint64_t(degree)*sizeof(uint32_t);
+-                            if(length>width || std::memcmp(record,original,length)!=0)
+-                                throw std::logic_error("recipe record differs from original coordinates or edges");
++                            uint32_t decoded[65];
++                            auto* list=rank_page::list(const_cast<char*>(original),decoded);
++                            const auto length=4+4ull*list[0];
++                            if(list[0]>64 || std::memcmp(record+coordinate_bytes,list,length)!=0 ||
++                               (rank_page::has(original) && std::memcmp(record,original+rank_page::offset,coordinate_bytes)))
++                                throw std::logic_error("recipe record differs from original edges");
+@@ -784 +894 @@
+-    struct Record {uint32_t node,parent,depth;std::vector<char> data;uint64_t own_page=no_page;};
++    struct Record {uint32_t node,parent,depth;std::vector<char> data;uint64_t own_page=no_page;bool internal=false,top10=false;};
+@@ -792,0 +903 @@
++            if(depth)records[it->second].internal=true;
+@@ -800 +911 @@
+-        void add(uint32_t node,uint32_t parent,const char* coords,unsigned dim,const uint32_t* nbr,unsigned n,unsigned width){
++        void add(uint32_t node,uint32_t parent,const char* coords,unsigned dim,const uint32_t* nbr,unsigned n,unsigned width,bool restart=false){
+@@ -802 +913,5 @@
+-            if(add_expansion(node,parent).depth<3)return;
++            // A speculative bridge was never expanded. Record no fictitious
++            // edge, but let the real expansion start its own seed at depth 3.
++            auto& rec=add_expansion(node,restart ? UINT32_MAX : parent);
++            if(restart)rec.depth=3;
++            if(rec.depth<3)return;
+@@ -811 +926 @@
+-        :width(rec),slots(rec ? std::min<unsigned>(10,block/rec) : 0),graph_nodes_per_sector(nodes_per_sector){
++        :width(rec),slots(rank_page::slots()),graph_nodes_per_sector(nodes_per_sector){
+@@ -821,0 +937,6 @@
++        if(const char* option=std::getenv("MERIT_DELTA_LOG")){
++            if(!std::strcmp(option,"log")) delta_log=true;
++            else if(std::strcmp(option,"0")) throw std::invalid_argument("MERIT_DELTA_LOG must be 0 or log");
++        }
++        if(!delta_log || !role_lru || width!=rank_page::width || rank_page::fragment_size*width>block)
++            throw std::invalid_argument("Delta log needs a bounded cache and space for the page footer");
+@@ -856,0 +978,2 @@
++        if(delta_log) std::cout<<"delta_log fragments="<<delta_fragments<<" pages="<<delta_pages
++            <<" merged="<<merged_fragments<<" retired="<<retired_refs<<std::endl;
+@@ -897 +1020,2 @@
+-                       ref.mask()>=(1u<<page.count) || find_slot(page,ref.mask(),entry.first)==UINT32_MAX)
++                       ref.mask()>=(1u<<page.count) || (!delta_log && (ref.delta() || ref.retired())) ||
++                       ref.delta()!=(find_slot(page,ref.mask(),entry.first)==UINT32_MAX))
+@@ -932 +1056 @@
+-        node_diag::report();
++        node_diag::report(); adj_diag::report();
+@@ -956,0 +1081,51 @@
++
++    // Only cache stable directory addresses. A miss can become a hit
++    // during the query. Each probe rechecks page state under the seed lock.
++    Seed* memo_seed(uint32_t id, ParentMemo* memo) {
++        if (!memo || id == UINT32_MAX) return find(id);
++        auto& entry = memo->entries[shard(id)];
++        if (entry.id == id) return entry.seed;
++        auto* s = find(id);
++        if (s) entry = {id, s};
++        return s;
++    }
++    // Read-only probe. Require a sealed page populated by an SSD read.
++    // Exclude mutable records, write forwarding and unrelated page owners.
++    Location prefetched_child(uint32_t node,uint32_t parent,int worker,ParentMemo* memo=nullptr) {
++        if(parent==UINT32_MAX)return {};
++        auto *s=memo_seed(parent,memo);
++        if(!s)return {};
++        std::lock_guard lock(s->mu);
++        for(auto ref:*s) {
++            if(!ref.sealed() || ref.retired())continue;
++            auto *p=&physical.at(ref.position());
++            unsigned slot=find_slot(*p,ref.mask(),node);
++            if(slot==UINT32_MAX)continue;
++            auto img=cache(p->owner(),worker).peek(key(p),slot+1);
++            if(img.bytes && img.worker>=0) return {p,parent,slot,img};
++        }
++        return {};
++    }
++    void use_prefetched_child(uint32_t node,const Location& loc,int worker) {
++        auto src=loc.image.source.lock();
++        cache(loc.p->owner(),worker).get(key(loc.p),loc.slot);
++        parent_hit(loc.owner,node,false);
++        if(loc.image.worker!=worker)++cross;
++        if(role_lru)role_lru->hit(src,true,true,true);
++    }
++
++    void prefetched_children(uint32_t id, int worker, std::vector<Location>& out,ParentMemo* memo=nullptr) {
++        auto* s=memo_seed(id,memo);
++        if(!s)return;
++        std::lock_guard lock(s->mu);
++        for(auto ref:*s){
++            if(!ref.sealed() || ref.retired())continue;
++            auto* p=&physical.at(ref.position());
++            auto img=cache(p->owner(),worker).peek(key(p),p->count);
++            if(!img.bytes || img.worker<0)continue;
++            for(unsigned bits=ref.mask();bits;bits&=bits-1) {
++                unsigned slot=__builtin_ctz(bits);
++                if(p->ids[slot]!=id)out.push_back({p,id,slot,img});
++            }
++        }
++    }
+@@ -960,10 +1135 @@
+-            Seed* s;
+-            if (memo && owner == parent && owner != UINT32_MAX) {
+-                auto& entry = memo->entries[shard(owner)];
+-                if (entry.id == owner) s = entry.seed;
+-                else {
+-                    s = find(owner);
+-                    // Directory entries live for the cache lifetime. A miss can change.
+-                    if (s) entry = {owner, s};
+-                }
+-            } else s = find(owner);
++            auto* s = memo_seed(owner, memo);
+@@ -972,0 +1139 @@
++                if(ref.retired())continue;
+@@ -1016 +1183 @@
+-    const char* record(const Location& l)const{return l.image.bytes->data+width*l.slot;}
++    const char* record(const Location& l)const{return l.p?rank_page::at(l.image.bytes->data,l.slot):l.image.bytes->data+width*l.slot;}
+@@ -1122,0 +1290 @@
++            if(ref.retired())continue;
+@@ -1131,0 +1300,52 @@
++    // Reuse a live seed copy. A missing base is reconstructed from
++    // the current expansion, never by reading an old page for writeback.
++    bool has_base(const Seed& seed) const {
++        for(auto ref:seed) {
++            if(ref.retired() || ref.delta()) continue;
++            if(!ref.sealed()){
++                auto* f=ref.fragment();
++                if(f->count && f->ids[0]==f->owner) return true;
++            }else if(pin_page(ref.position())) return true;
++        }
++        return false;
++    }
++
++    // Only compact when three surviving delta fragments and the old base
++    // fit with the new children. Use this query's records or a prefetch hit.
++    // Failed attempts leave the old references untouched. Scratch space
++    // is the incoming fragment's existing image and ID array.
++    unsigned try_merge(Query& q,Seed& s,Fragment& fresh,Image& img,size_t incoming,int worker) {
++        if(fresh.index<4 || incoming>=rank_page::fragment_size) return 0;
++        unsigned deltas=0;
++        for(unsigned i=0;i<fresh.index;++i){
++            auto ref=s.at(i);
++            if(!ref.sealed())return 0;
++            if(!ref.retired() && ref.delta() && pin_page(ref.position()))++deltas;
++        }
++        if(deltas<3) return 0;
++        fresh.ids[0]=fresh.owner;
++        std::memcpy(img.bytes->data,q.records[q.index.at(fresh.owner)].data.data(),width);
++        unsigned count=1;
++        for(unsigned i=0;i<fresh.index;++i){
++            auto ref=s.at(i);
++            if(ref.retired() || !pin_page(ref.position()))continue;
++            auto& page=physical.at(ref.position());
++            for(unsigned bits=ref.mask();bits;bits&=bits-1){
++                const auto slot=unsigned(__builtin_ctz(bits)),id=page.ids[slot];
++                if(std::find(fresh.ids.begin(),fresh.ids.begin()+count,id)!=fresh.ids.begin()+count)continue;
++                if(count+incoming>=rank_page::fragment_size) return 0;
++                auto at=q.index.find(id);
++                char* dest=img.bytes->data+width*count;
++                if(at!=q.index.end() && q.records[at->second].data.size()==width)
++                    std::memcpy(dest,q.records[at->second].data.data(),width);
++                else {
++                    auto hit=cache(page.owner(),worker).peek(key(&page),slot+1);
++                    if(!hit.bytes)return 0;
++                    rank_page::restore(dest,rank_page::at(hit.bytes->data,slot),coordinate_bytes);
++                }
++                fresh.ids[count++]=id;
++            }
++        }
++        fresh.merged=true;
++        return count;
++    }
+@@ -1153 +1373 @@
+-            if(!p || p->frozen || p->count==slots){
++            if(!p || p->frozen || p->count==rank_page::fragment_size){
+@@ -1163 +1383 @@
+-                if(old==slots) continue;
++                if(old==rank_page::fragment_size) continue;
+@@ -1165 +1385,10 @@
+-                if(!old) p->ids[n++]=seed;
++                img={std::make_shared<Bytes>(),0,worker};
++                if(!old){
++                    if(delta_log && has_base(s))
++                        n=try_merge(q,s,*p,img,missing.size()-i,worker);
++                    else {
++                        p->ids[n++]=seed;
++                        std::memcpy(img.bytes->data,q.records[q.index.at(seed)].data.data(),width);
++                    }
++                }
++                unsigned slot=n;
+@@ -1167 +1396 @@
+-                while(i<missing.size() && n<slots) {
++                while(i<missing.size() && n<rank_page::fragment_size) {
+@@ -1174,4 +1403,2 @@
+-                img={std::make_shared<Bytes>(),n,worker};
+-                if(!old)
+-                    memcpy(img.bytes->data,q.records[q.index.at(seed)].data.data(),width);
+-                else {
++                img.count=n;
++                if(old){
+@@ -1183 +1409,0 @@
+-                unsigned slot=old?old:1;
+@@ -1188,0 +1415,2 @@
++                for(unsigned j=old;j<n;++j)
++                    p->priorities[j]=rank_page::priority(img.bytes->data+width*j);
+--- a/include/seed_page_packer.h
++++ b/include/seed_page_packer.h
+@@ -45 +45 @@
+-    void push(SeedRef seed, unsigned count, Emit&& emit) {
++    void push(SeedRef seed, unsigned count, Emit&& emit, bool limit_fragments=false) {
+@@ -70 +70,2 @@
+-        if (selected->used == capacity) selected->flush(emit);
++        if (selected->used == capacity || (limit_fragments && selected->fragments.size() == capacity))
++            selected->flush(emit);
+--- a/include/pipe_search.h
++++ b/include/pipe_search.h
+@@ -14,0 +15,20 @@
++enum class Mode { Original, Fixed, Ramp, Tight };
++inline Mode mode() {
++    static const Mode value=[](){
++        auto p=std::getenv("MERIT_FLOW");
++        if(!p || !std::strcmp(p,"off"))return Mode::Original;
++        if(!std::strcmp(p,"fixed"))return Mode::Fixed;
++        if(!std::strcmp(p,"ramp"))return Mode::Ramp;
++        if(!std::strcmp(p,"tight"))return Mode::Tight;
++        throw std::invalid_argument("invalid MERIT_FLOW");
++    }();
++    return value;
++}
++inline unsigned extra(unsigned width) {
++    if(width<=1 || width>90 || mode()==Mode::Original)return 0;
++    return mode()==Mode::Tight ? 1u : 3u;
++}
++struct FlowStats {
++    unsigned blocked=0, block_us=0, refill_ready=0, burst=0, stale=0, arrived=0,
++             final_depth=0, at_full=0, steps=0, flying_sum=0, excess=0;
++};
+@@ -38,0 +59,5 @@
++    Queue(Queue &&other) noexcept : ctx(other.ctx), events(std::move(other.events)), pending(other.pending)
++    {
++        other.pending = 0;
++    }
++    unsigned outstanding() const { return pending; }
+@@ -52,0 +78,2 @@
++        if (pending + count > events.size())
++            events.resize(pending + count);
+@@ -85,3 +112,3 @@
+-template <class Entry, class Cache, class Candidates, class Lookup, class GraphRead, class Expand>
+-void search(io_context_t ctx, unsigned width, Cache &cache, int worker, Candidates &candidates, Lookup lookup,
+-            GraphRead graph_read, Expand expand, QueryStats *stats)
++template <class Entry, class Cache, class Candidates, class Lookup, class GraphRead, class Expand, class AddReads, class CompleteVector, class Promote>
++Queue search(io_context_t ctx, unsigned width, Cache &cache, int worker, Candidates &candidates, Lookup lookup,
++            GraphRead graph_read, Expand expand, QueryStats *stats, AddReads add_reads, CompleteVector complete_vector, FlowStats &flow, Promote promote)
+@@ -97 +124,6 @@
+-    std::vector<Slot> slots(width);
++    const auto headroom=extra(width);
++    const bool split=headroom>0;
++    const bool ramp=split && mode()!=Mode::Fixed;
++    unsigned target=ramp ? std::min(width,4u) : width;
++    unsigned inflight=0;
++    std::vector<Slot> slots(width+headroom);
+@@ -99,2 +131,2 @@
+-    batch.reserve(width);
+-    Queue queue(ctx, width);
++    batch.reserve(width + 2);
++    Queue queue(ctx, width + 2);
+@@ -103,0 +136,4 @@
++        if (!data) {
++            complete_vector();
++            return;
++        }
+@@ -104,0 +141,5 @@
++        if(!inflight)throw std::logic_error("graph completion underflow");
++        --inflight;
++        ++flow.arrived;
++        if(candidates.size()==candidates.capacity() &&
++           candidates[candidates.size()-1]<leader->node.candidate)++flow.stale;
+@@ -155,0 +197 @@
++        ++inflight;
+@@ -160,2 +202,4 @@
+-    while (active || candidates.has_unexpanded_node())
+-    {
++    auto can_fill=[&]() {
++        return active<target+headroom && inflight<target && candidates.has_unexpanded_node();
++    };
++    auto refill=[&](bool vectors) {
+@@ -163 +207 @@
+-        for (size_t i = 0; i < slots.size() && active < width && candidates.has_unexpanded_node(); ++i)
++        for (size_t i=0; i<slots.size() && can_fill(); ++i)
+@@ -165 +209,4 @@
+-                issue(slots[i], i);
++                issue(slots[i],i);
++        if(ready && !batch.empty()) flow.refill_ready+=batch.size();
++        if(vectors)add_reads(batch);
++        if(batch.empty())return;
+@@ -167,9 +214,6 @@
+-        if (!batch.empty())
+-        {
+-            queue.submit(batch.data(), batch.size());
+-            if (stats)
+-            {
+-                stats->n_disk_reads += batch.size();
+-                stats->n_4k += batch.size();
+-                ++stats->n_hops; // Submission groups in this mode.
+-            }
++        queue.submit(batch.data(),batch.size());
++        if(stats){
++            stats->io_us+=timer.elapsed();
++            stats->n_disk_reads+=batch.size();
++            stats->n_4k+=batch.size();
++            ++stats->n_hops;
+@@ -177,5 +221,33 @@
+-        // Block only when no resident or completed candidate can be expanded.
+-        queue.poll(!ready, complete);
+-        if (stats)
+-            stats->io_us += timer.elapsed();
+-        for (unsigned n = 0; n < expansions_per_refill && ready; ++n)
++    };
++
++    while (active || candidates.has_unexpanded_node())
++    {
++        // Promote at most one resident candidate per outer iteration.
++        // The original head remains eligible, with no extra SSD request.
++        if (can_fill()) promote();
++        refill(true);
++        if(!ready && !inflight)throw std::logic_error("no graph progress");
++        const bool block=!ready;
++        const unsigned before=flow.arrived;
++        timer.reset();
++        queue.poll(block,complete);
++        const auto us=timer.elapsed();
++        if(stats)stats->io_us+=us;
++        if(block){++flow.blocked;flow.block_us+=us;}
++        // An AIO completion releases a physical read credit immediately.
++        // Leave the result in its pinned slot until CPU expansion consumes it.
++        if(split && flow.arrived!=before) {
++            if(ramp && target<width && flow.arrived>=5 && 10*flow.stale<=flow.arrived)
++                ++target;
++            if(can_fill())refill(false);
++        }
++        if(inflight>target || active>target+headroom || ready>active)
++            throw std::logic_error("pipeline bound");
++        if(active>width)++flow.excess;
++        if(!ready)continue; // only vector completions while waiting for graph I/O
++        // Avoid waiting for the next graph read between cheap memory hits.
++        // Revisit scheduling sooner when a slot is needed for another read.
++        unsigned budget=split ? std::min(ready,4u) : expansions_per_refill;
++        if(split && inflight<target && candidates.has_unexpanded_node())budget=1;
++        if(ready>2 && budget>2)++flow.burst;
++        for (unsigned n=0; n<budget && ready; ++n)
+@@ -182,0 +255,3 @@
++            ++flow.steps;
++            flow.flying_sum+=inflight;
++            flow.at_full+=inflight==width;
+@@ -194,0 +270,4 @@
++    if(inflight || ready)throw std::logic_error("graph queue not drained");
++    flow.final_depth=target;
++    // The graph slots are drained. Hand any in-flight vector I/O to reranking.
++    return queue;
+--- a/include/neighbor.h
++++ b/include/neighbor.h
+@@ -99,0 +100,2 @@
++    size_t first_unexpanded_index() const { return _cur; }
++

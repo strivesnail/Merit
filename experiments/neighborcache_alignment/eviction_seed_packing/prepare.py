@@ -7,7 +7,9 @@ import tempfile
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("destination", type=Path, help="new directory for the prepared source")
-parser.add_argument("--dynamic-quota", action="store_true", help="build the bounded dual-LRU cache with optional parent-copy deduplication")
+options = parser.add_mutually_exclusive_group()
+options.add_argument("--fusion", action="store_true", help="build the bounded cache with pipelined reranking and both prefetch strategies")
+options.add_argument("--dynamic-quota", action="store_true", help="build the bounded dual-LRU cache with optional parent-copy deduplication")
 args = parser.parse_args()
 destination = args.destination.resolve()
 if destination.exists():
@@ -31,8 +33,11 @@ with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
     for header in (package / "include").glob("*.h"):
         shutil.copy2(header, source / "include" / header.name)
     shutil.copy2(package / "linux_read_recovery.h", source / "src")
-    if args.dynamic_quota:
-        variant = package / "dynamic_quota"
+    variants = ["dynamic_quota"] if args.dynamic_quota or args.fusion else []
+    if args.fusion:
+        variants.append("fusion")
+    for name in variants:
+        variant = package / name
         with (variant / "diskann.patch").open("rb") as patch:
             subprocess.run(["patch", "--batch", "--no-backup-if-mismatch", "--forward", "--fuzz=0", "-p1"], cwd=source, stdin=patch, check=True)
         for header in (variant / "include").glob("*.h"):
