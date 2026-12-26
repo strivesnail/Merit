@@ -1,5 +1,10 @@
 # Eviction-triggered DiskANN NeighborCache
 
+> Historical experiment. Use [commit 5a57803](https://github.com/strivesnail/Merit/tree/5a57803866fd11aaf5f46adfa92637912f8f67f1)
+> for the commands and measurements below. The current preparation script
+> uses this layer as a dependency of the single NC search profile.
+
+
 This directory packages the L=32 benchmark implementation. A query records expanded parent–child pairs starting at depth three (medoid at depth zero). An N-cache eviction freezes subscribed seed fragments. If a required member is already absent, its fragment can be sent directly to packing. Fragments from one query go to the same one of 256 open-page positions. Pages seal when full or when the next fragment does not fit. Background writers persist the sealed 4 KiB pages.
 
 The retained implementation includes stable seed records, compact page and slot references, a 64-shard slot-based N-cache LRU and shared prefetch entries whose storage is reused on replacement. The benchmark archives scalar query statistics in losslessly compressed windows and reconstructs the per-query CSV and percentiles after search.

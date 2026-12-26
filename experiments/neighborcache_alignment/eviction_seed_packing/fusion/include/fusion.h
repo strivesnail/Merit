@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include "handled.h"
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -34,7 +35,22 @@ bool rejected(uint32_t id, const uint32_t* children, const float* scores,
               size_t n, float cutoff, const Ids& handled) {
     auto it=std::find(children,children+n,id);
     return it!=children+n && scores[it-children]>cutoff &&
-           std::find(handled.begin(),handled.end(),id)==handled.end();
+           !handled.contains(id);
+}
+
+// The queue is full. Insertions can only improve its cutoff. Keep ties for
+// the exact ID comparator and recheck candidates in their original order.
+inline unsigned candidate_mask(const float *distances, unsigned count, float cutoff) {
+#ifdef __AVX512F__
+    const auto lanes = (1u << count) - 1;
+    const auto ds = _mm512_maskz_loadu_ps(lanes, distances);
+    return lanes & _mm512_cmp_ps_mask(ds, _mm512_set1_ps(cutoff), _CMP_NGT_UQ);
+#else
+    unsigned mask = 0;
+    for (unsigned i = 0; i < count; ++i)
+        if (!(distances[i] > cutoff)) mask |= 1u << i;
+    return mask;
+#endif
 }
 
 // Batch only previously unseen grandchildren. No recursion or vector reads.

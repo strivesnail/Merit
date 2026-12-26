@@ -1,5 +1,10 @@
 # Dynamic D-cache quotas and parent-copy deduplication
 
+> Historical experiment. Use [commit 5a57803](https://github.com/strivesnail/Merit/tree/5a57803866fd11aaf5f46adfa92637912f8f67f1)
+> for the commands and measurements below. The current preparation script
+> uses this layer as a dependency of the single NC search profile.
+
+
 For navigation and the default PipeANN scheduler, use the [main search example](../../../../README.md#search). The historical measurements below used the medoid and the full N-cache budget.
 
 Prepare the measured DiskANN driver from the repository root.

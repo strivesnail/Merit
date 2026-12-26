@@ -1,4 +1,4 @@
-# MERIT + Nav + PipeANN
+# MERIT NeighborCache (NC)
 
 MERIT starts DiskANN search from a tagged graph in RAM and groups related
 nodes into 4 KiB SSD pages. The SPACEV100M profile combines two ways of using
@@ -17,16 +17,16 @@ Each query keeps up to seven graph reads and two speculative vector reads in
 flight. Exact reranking uses the best 34 expanded candidates by PQ score.
 GCC builds prefetch 40-byte PQ codes and score four candidates at a time.
 
-## Build the bounded cache on Linux
+## Build NC on Linux
 
-The SPACEV100M configuration uses the [dynamic quota cache](experiments/neighborcache_alignment/eviction_seed_packing/dynamic_quota/README.md)
-with separate leaf and internal LRUs. Start from a Git checkout with the
+The preparation script applies the eviction, quota and fusion layers in
+order to produce one NC implementation. Start from a Git checkout with the
 [DiskANN dependencies](diskann/README.md), libaio, zstd and GNU patch installed.
 Choose a new source directory for each preparation.
 
 ```sh
 python3 experiments/neighborcache_alignment/eviction_seed_packing/prepare.py \
-    --fusion build/merit-source
+    build/merit-source
 cmake -S build/merit-source -B build/merit -DCMAKE_BUILD_TYPE=Release
 cmake --build build/merit -j --target search_disk_index
 ```
@@ -37,9 +37,12 @@ Use Linux AIO with 4 KiB sectors, a full-vector disk index, a navigation
 graph and fresh output paths. The profile targets 100-dimensional int8 L2
 data, at most 64 neighbors per node and at most 2^27 nodes.
 The path cache requires aligned coordinate records of at most 100 bytes.
-The prepared fusion build requires the pipeline and a bounded cache. Use
-the earlier `--dynamic-quota` build for synchronous beams, filtering or the
-previous cache layout.
+The prepared build uses the fixed-depth pipeline and supports unfiltered
+search. It requests transparent huge pages for the 40-byte PQ codes and the
+offline directory. The kernel may fall back to normal pages. SSD reads
+remain 4 KiB. Lookahead batches the children of multiple prefetched nodes,
+prefetches each batch once and filters candidates in groups of 16 on
+AVX-512F builds. Equal scores still use the original ID tie-break.
 
 Set `INDEX`, `NAV`, `QUERIES` and `OUTPUT` to the input index prefix, tagged
 memory graph prefix, query file and a new output prefix. Use a separate
@@ -52,23 +55,61 @@ Follow the [experiment instructions](AGENTS.md) before timing SSD runs.
 build/merit/apps/search_disk_index \
     --data_type int8 --dist_fn l2 --index_path_prefix "$INDEX" \
     --mem_index_path "$NAV" --mem_L 32 --query_file "$QUERIES" \
-    --gt_file null --recall_at 10 --search_list 32 --beamwidth 7 \
+    --gt_file null --recall_at 10 --search_list 512 --beamwidth 7 \
     --num_threads 10 --num_nodes_to_cache 0 --neighborcache_memory_gb 0 \
     --enable_query_sector_cache --result_path "$OUTPUT"
 ```
 
 The [SPACEV profile](experiments/neighborcache_alignment/eviction_seed_packing/fusion/spacev.env)
-enables both strategies. After sourcing it, set `MERIT_NEAR_PREFETCH=0` or
-`MERIT_PQ_LOOKAHEAD=0` to disable either one independently. The binary alone
-leaves both off. Completion order and the cache contents can affect recall.
+enables both prefetch strategies and exact visited-node checks. On x86-64
+with AVX-512F each query worker uses a 1 MiB table with 16 full IDs per
+bucket. Overflow goes to an exact set. Build on the target machine.
 
-The profile also sets `MERIT_FAST_VISITED=1`. On x86-64 with AVX-512F,
-each search worker uses a 1 MiB table to check visited node IDs during
-ordinary expansion and one-hop lookahead. Each 64-byte bucket holds 16
-full IDs. Overflow goes to the original exact set, which also handles all
-IDs on CPUs without AVX-512F. Set `MERIT_FAST_VISITED=0` after sourcing
-the profile to use the original set alone. Build on the target machine
-when using the native Release flags.
+### Using a prebuilt D-cache
+
+For a cold start the same executable learns pages from the current search.
+To reuse an existing offline image, export these paths **before** launching
+the search. All files must correspond to the same graph and neighbor order.
+The image files and dataset are external inputs.
+
+```sh
+export OFF_ROOT="$DIR/root.u32" OFF_EXTRA="$DIR/fallback.u32"
+export OFF_OFFSETS="$PACK/cache.offsets.u32" OFF_REFS="$PACK/cache.refs.u32"
+export OFF_PATH0="$SSD0/cache.pages" OFF_PATH1="$SSD1/cache.pages" OFF_PATH2="$SSD2/cache.pages"
+export ONLINE_MASK="$COVERAGE" ONLINE_LOG="$OUTPUT.edges"
+```
+
+The directory stores one uint32 root reference per node and sorted
+(node, parent, reference) uint32 fallback triples. A reference packs the
+page number above four slot bits. The offsets array has N+1 entries and
+indexes the page IDs in the refs array. Page P resides at page P/3 in
+stripe P%3, using integer division. The graph itself can also be striped
+by an external I/O adapter independently of these cache files.
+
+The coverage file contains one uint64 per parent, one bit per neighbor
+slot. The background writer deduplicates new expansions within a parent,
+appends uint32 (parent, child) pairs to a fresh log, and syncs it on drain.
+The running search keeps the original image read-only. Incorporating the
+new edges into a later image requires a separate offline step.
+
+## DiskANN baseline
+
+Use the unmodified [Microsoft C++ checkout](https://github.com/microsoft/DiskANN/tree/78256bbab4685e1774e78d331e081a153be26823)
+in a separate build directory. The `diskann/` directory here is a project
+fork. For a three-SSD comparison, use the same external graph striping
+adapter for all engines and report it explicitly. For native single-drive
+runs, load the original index directly without an adapter.
+
+```sh
+git clone https://github.com/microsoft/DiskANN.git build/upstream
+git -C build/upstream checkout --detach 78256bbab4685e1774e78d331e081a153be26823
+cmake -S build/upstream -B build/official -DCMAKE_BUILD_TYPE=Release
+cmake --build build/official -j --target search_disk_index
+build/official/apps/search_disk_index \
+    --data_type int8 --dist_fn l2 --index_path_prefix "$INDEX" \
+    --query_file "$QUERIES" --gt_file null --recall_at 10 --search_list 512 \
+    --beamwidth 7 --num_threads 10 --num_nodes_to_cache 0 --result_path "$OUTPUT.official"
+```
 
 ## Navigation graph
 
@@ -90,27 +131,15 @@ build/merit/apps/build_memory_index --data_type float --dist_fn l2 \
 cp sample_ids.bin nav.tags
 ```
 
-## Other builds and tests
+## NC checks
 
-The direct `diskann` build uses the [original path cache](diskann/README-path-seed.md)
-and the original rolling scheduler. The fusion build above also uses the
-quota and eviction code assembled by `prepare.py`. Run its in-memory checks
-after preparing the source tree.
+After preparing the source tree, run the in-memory checks.
 
 ```sh
-c++ -std=c++17 -O2 -fopenmp -Ibuild/merit-source/include \
+c++ -std=c++17 -O2 -march=native -fopenmp -Ibuild/merit-source/include \
     experiments/neighborcache_alignment/eviction_seed_packing/fusion/check_fusion.cpp \
     -latomic -o build/check_fusion
 build/check_fusion
-```
-
-```sh
-cmake -S diskann -B build/native -DCMAKE_BUILD_TYPE=Release -DUNIT_TEST=ON
-cmake --build build/native -j --target search_disk_index check_pipe_search
-ctest --test-dir build/native -R check_pipe_search --output-on-failure
-cmake -S neighborcache_backend -B build/backend -DCMAKE_BUILD_TYPE=Release
-cmake --build build/backend -j
-ctest --test-dir build/backend --output-on-failure
 ```
 
 [Engine integration](neighborcache_backend/README.md) · [Experiment ledger](experiments/neighborcache_alignment/EXPERIMENTS.md)

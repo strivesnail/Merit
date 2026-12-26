@@ -29,11 +29,35 @@ static void check_pq() {
     }
 }
 
+static void check_lookahead() {
+    using namespace diskann::fusion;
+    std::mt19937 gen(531);
+    Handled handled;
+    std::unordered_set<uint32_t> expected;
+    for (unsigned i=0; i<25000; ++i) {
+        const auto id = i == 0 ? UINT32_MAX : gen() % 32000;
+        assert(handled.contains(id) == bool(expected.count(id)));
+        handled.push_back(id);
+        handled.push_back(id);
+        expected.insert(id);
+    }
+    for (auto id : expected) assert(handled.contains(id));
+    // Include partial SIMD blocks and ties at the queue tail.
+    for (unsigned n=1; n<=16; ++n) {
+        for (unsigned trial=0; trial<500; ++trial) {
+            float distances[16];
+            unsigned mask=0;
+            for (unsigned i=0; i<n; ++i) {
+                distances[i] = float(gen() % 9);
+                if (distances[i] <= 4.f) mask |= 1u << i;
+            }
+            assert(candidate_mask(distances, n, 4.f) == mask);
+        }
+    }
+}
+
 static void check_dense_page() {
     using namespace diskann::rank_page;
-    setenv("MERIT_LAYOUT", "dense", 1);
-    setenv("MERIT_SELECT", "internal", 1);
-    setenv("MERIT_SLOTS", "15", 1);
     alignas(4) char page[block]{}, staging[15][width]{}, vector[100]{};
     const char *members[15];
     for (unsigned i = 0; i < slots(); ++i) {
@@ -44,7 +68,7 @@ static void check_dense_page() {
         vector[0] = char(i);
         attach(staging[i], vector, 100);
         put(staging[i], (header(staging[i]) & ~0xff00u) |
-            (config().score(i, i < 14, 0, 0, 0, false) << 8));
+            (score(i == 14, 0, 0) << 8));
     }
     seal(page, 15, 1, members, 100);
     for (unsigned i = 0; i < slots(); ++i) {
@@ -109,6 +133,7 @@ static void check_visited() {
 
 int main() {
     check_visited();
+    check_lookahead();
     check_pq();
     check_dense_page();
     using namespace diskann;
@@ -136,7 +161,8 @@ int main() {
     assert(q.closest_unexpanded().id==4);
     assert(q.closest_unexpanded().id==6);
     assert(!q.has_unexpanded_node());
-    std::vector<uint32_t> handled={53};
+    fusion::Handled handled;
+    handled.push_back(53);
     uint32_t children[]={51,52,53,54};
     float scores[]={1.f,2.f,3.f,4.f};
     assert(!fusion::rejected(51,children,scores,4,2.f,handled));
