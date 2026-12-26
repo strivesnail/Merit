@@ -3,6 +3,7 @@
 #include <iostream>
 #include <unordered_set>
 #include "fusion.h"
+#include "query_visited.h"
 #include "neighbor.h"
 #include "fused_pq.h"
 #include "inline_rerank.h"
@@ -58,7 +59,56 @@ static void check_dense_page() {
     assert(has(at(page, 14)) && !has(at(page, 13)));
 }
 
+static void check_visited() {
+    using diskann::fusion::QueryVisited;
+    unsetenv("MERIT_FAST_VISITED");
+    assert(!QueryVisited().accelerated());
+    for (bool enabled : {false, true}) {
+        setenv("MERIT_FAST_VISITED", enabled ? "1" : "0", 1);
+        QueryVisited visited;
+        assert(visited.accelerated() == (enabled && QueryVisited::supported()));
+        std::unordered_set<uint32_t> reference;
+        auto check = [&](uint32_t id) {
+            const bool expected = reference.insert(id).second;
+            assert(visited.insert(id).second == expected);
+        };
+        for (int pass = 0; pass < 2; ++pass) {
+            // UINT32_MAX also represents an unoccupied slot.
+            check(UINT32_MAX);
+            check(UINT32_MAX);
+            check(0);
+            check(0);
+            // Force overflow by putting more than 16 distinct IDs in bucket 0.
+            for (uint32_t id = 1, count = 0; count < 48; ++id) {
+                if ((id * 2654435769u) >> 18) continue;
+                check(id);
+                check(id);
+                ++count;
+            }
+            std::mt19937 gen(491);
+            for (unsigned i = 0; i < 400000; ++i) {
+                const uint32_t id = gen() % 100000000;
+                check(id);
+                check(id);
+            }
+            for (auto id : reference)
+                assert(!visited.insert(id).second);
+            visited.clear();
+            visited.clear();
+            reference.clear();
+        }
+        uint32_t children[] = {7, 2, 7, UINT32_MAX, 3, 2}, out[6];
+        visited.prefetch(children, 6);
+        assert(diskann::fusion::collect(children, 6, out, visited) == 4);
+        assert(out[0] == 7 && out[1] == 2 && out[2] == UINT32_MAX && out[3] == 3);
+        assert(!visited.insert(7).second);
+        std::cout << "visited set passed, AVX-512 active=" << visited.accelerated() << '\n';
+    }
+    unsetenv("MERIT_FAST_VISITED");
+}
+
 int main() {
+    check_visited();
     check_pq();
     check_dense_page();
     using namespace diskann;

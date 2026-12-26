@@ -12,6 +12,9 @@
 +            return;
 +        }
 +#endif
+@@ -1473 +1483 @@
+-    tsl::robin_set<uint64_t> &visited = query_scratch->visited;
++    auto &visited = query_scratch->visited;
 @@ -1577,0 +1588 @@
 +        bool from_d = false;
 @@ -1586 +1597 @@
@@ -62,7 +65,9 @@
 +        } else {
 +            full_retset.emplace_back(id, entry.prepared ? entry.distance : exact_distance(coords));
 +        }
-@@ -1722,0 +1765,43 @@
+@@ -1698,0 +1741 @@
++        visited.prefetch(neighbors, size);
+@@ -1722,0 +1766,44 @@
 +        if (extra_hop && size && retset.size() == l_search)
 +        {
 +            // Select all bridges before scratch reuse. Later PQ insertions
@@ -88,6 +93,7 @@
 +                const auto list = rank_page::list(const_cast<char *>(raw),scratch);
 +                if (*list > _max_degree || *list > unseen_neighbors.size())
 +                    throw std::runtime_error("Invalid lookahead neighborhood");
++                visited.prefetch(list + 1, *list);
 +                size_t n = fusion::collect(list+1, *list, unseen_neighbors.data(), visited);
 +                if (!n) continue;
 +                compute_dists(unseen_neighbors.data(), n, dist_scratch);
@@ -106,10 +112,10 @@
 +            }
 +            images.clear();
 +        }
-@@ -1735,0 +1821,2 @@
+@@ -1735,0 +1823,2 @@
 +    if (_path_cache && (!use_pipeline || _use_disk_index_pq || use_reorder_data))
 +        throw std::invalid_argument("Final rerank experiment requires PipeANN and full base records");
-@@ -1737,0 +1825,12 @@
+@@ -1737,0 +1827,12 @@
 +        static const size_t rerank_limit=[](){
 +            const char *v=std::getenv("MERIT_FINAL_PQ");
 +            if (!v || !*v || std::strspn(v,"0123456789")!=std::strlen(v))
@@ -122,10 +128,10 @@
 +        const auto reserve_count = std::max<size_t>(64, l_search + beam_width * 3);
 +        ranking.reserve(reserve_count);
 +        if(!reread_all) saved.reserve(reserve_count * _disk_bytes_per_point);
-@@ -1749,2 +1847,0 @@
+@@ -1749,2 +1849,0 @@
 -            if (!base_read && !entry.resident)
 -                admit_node(entry.candidate.id, entry.record);
-@@ -1753,2 +1850,222 @@
+@@ -1753,2 +1852,222 @@
 -        pipeline::search<ExpandedNode>(ctx, beam_width, *_path_cache, path_worker, retset, lookup, graph_read, expand,
 -                                       stats);
 +        // The high end of the existing scratch slab belongs to speculative reads.
@@ -350,10 +356,10 @@
 +            v.elapsed+=rerank_timer.elapsed();
 +        }
 +
-@@ -2255,0 +2573,2 @@
+@@ -2255,0 +2575,2 @@
 +    if(_disk_bytes_per_point>100 || _max_degree>64 || _num_points>(1u<<27) || !std::getenv("MERIT_HOT_VECTOR"))
 +        throw std::invalid_argument("Inline rerank supports <=100 coordinate bytes, degree <=64 and 27-bit IDs");
-@@ -2257 +2576 @@
+@@ -2257 +2578 @@
 -    auto pages=std::make_unique<PathSeedCache>(prefix+"_pathseed.data",_max_node_len,n?std::stoul(n):3200,
 +    auto pages=std::make_unique<PathSeedCache>(prefix+"_pathseed.data",rank_page::width,n?std::stoul(n):3200,
 --- a/include/neighborcache_path_seed.h
@@ -903,3 +909,10 @@
 @@ -99,0 +100,2 @@
 +    size_t first_unexpanded_index() const { return _cur; }
 +
+--- a/include/scratch.h
++++ b/include/scratch.h
+@@ -13,0 +14 @@
++#include "query_visited.h"
+@@ -152 +153 @@
+-    tsl::robin_set<size_t> visited;
++    fusion::QueryVisited visited;

@@ -62,6 +62,14 @@ enables both strategies. After sourcing it, set `MERIT_NEAR_PREFETCH=0` or
 `MERIT_PQ_LOOKAHEAD=0` to disable either one independently. The binary alone
 leaves both off. Completion order and the cache contents can affect recall.
 
+The profile also sets `MERIT_FAST_VISITED=1`. On x86-64 with AVX-512F,
+each search worker uses a 1 MiB table to check visited node IDs during
+ordinary expansion and one-hop lookahead. Each 64-byte bucket holds 16
+full IDs. Overflow goes to the original exact set, which also handles all
+IDs on CPUs without AVX-512F. Set `MERIT_FAST_VISITED=0` after sourcing
+the profile to use the original set alone. Build on the target machine
+when using the native Release flags.
+
 ## Navigation graph
 
 `$NAV` names a static Vamana graph. Its companion files `$NAV.data` and
